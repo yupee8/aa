@@ -93,7 +93,7 @@ var actions = [
         author:"U355691",
         opacity:0.30499267578125,
         width:0,
-        subject:"highlight"
+        subject:"magenta"
     });
 }},
 
@@ -153,8 +153,8 @@ var actions = [
     var f = n === "Custom..." ? app.response("Filename:", "Save As", "_n1") : n;
 
     if (f) {
-        //this.saveAs("/c/jo/diff/" + f + ".pdf");
-        this.saveAs("/c/Users/U355691/Downloads/jo/diff/" + f + ".pdf");
+        this.saveAs("/c/jo/diff/" + f + ".pdf");
+        //this.saveAs("/c/Users/U355691/Downloads/jo/diff/" + f + ".pdf");
         app.alert(f + ".pdf Saved!", 3);
     }
 }},
@@ -497,6 +497,120 @@ var actions = [
 }},
 
 
+
+
+{ name: "sumComments4", run: function () {
+    var doc = this, TAB = "\t", NL = "\r", xl = false;
+    doc.syncAnnotScan();
+    var A = doc.getAnnots() || [];
+    if (!A.length) return app.alert("No comments found.", 3);
+
+    function clean(v) {                           // one line, trimmed, "(none)" if empty
+        v = String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "");
+        return v || "(none)";
+    }
+    function count(key, num, fold, list) {        // -> [[label, count], ...] sorted
+        var c = {}, r = [], k, v;
+        (list || A).forEach(function (a) {
+            v = clean(key(a)); k = "k:" + (fold ? v.toLowerCase() : v);
+            (c[k] = c[k] || [v, 0])[1]++;
+        });
+        for (k in c) r.push(c[k]);
+        return r.sort(num ? function (x, y) { return x[0] - y[0]; }
+                          : function (x, y) { return y[1] - x[1] || (x[0] < y[0] ? -1 : 1); });
+    }
+    function sec(title, rows, pre) {              // one section: "name_count" or "name<TAB>count"
+        return [title + (xl ? TAB + "COUNT" : "")].concat(rows.length ? rows.map(function (r) {
+            var t = String(r[0]);
+            return xl ? t + TAB + r[1] : (pre || "") + (t.length > 60 ? t.slice(0, 57) + "..." : t) + "_" + r[1];
+        }) : ["(none)"], [""]);
+    }
+    function au(a) { return a.author; }
+    function su(a) { return a.subject; }
+    function nn(f) { return A.filter(f).length; }
+    function matrix() {                           // author x subject
+        var as = count(au), cols = count(su).map(function (s) { return s[0]; }), m = {}, out;
+        function g(a, c) { return m[a + TAB + c] || 0; }
+        A.forEach(function (a) { var k = clean(a.author) + TAB + clean(a.subject); m[k] = (m[k] || 0) + 1; });
+        if (xl) return ["AUTHOR x SUBJECT" + TAB + cols.join(TAB) + TAB + "TOTAL"].concat(as.map(function (r) {
+            return r[0] + TAB + cols.map(function (c) { return g(r[0], c); }).join(TAB) + TAB + r[1];
+        }), [""]);
+        out = ["AUTHOR x SUBJECT"];
+        as.forEach(function (r) {
+            cols.filter(function (c) { return g(r[0], c); })
+                .sort(function (x, y) { return g(r[0], y) - g(r[0], x); })
+                .forEach(function (c) { out.push(r[0] + "_" + c + "_" + g(r[0], c)); });
+        });
+        return out.concat([""]);
+    }
+    function hidden(a) { return a.hidden || a.noView; }
+    var H = A.filter(hidden).sort(function (x, y) {   // hidden comments, sorted by author then page
+        var p = clean(x.author), q = clean(y.author);
+        return p < q ? -1 : p > q ? 1 : x.page - y.page;
+    });
+    function tbl(head, rows) { return [head].concat(rows.length ? rows : ["(none)"], [""]); }
+    function hidPage() {                          // hidden: author + page + count
+        var G = [];
+        H.forEach(function (a) {                  // H is sorted, so same author+page are next to each other
+            var n = clean(a.author), l = G[G.length - 1];
+            if (l && l[0] == n && l[1] == a.page + 1) l[2]++; else G.push([n, a.page + 1, 1]);
+        });
+        return tbl(xl ? "HIDDEN AUTHOR" + TAB + "PAGE" + TAB + "COUNT" : "HIDDEN BY AUTHOR/PAGE", G.map(function (g) {
+            return xl ? g.join(TAB) : g[0] + "_p" + g[1] + "_" + g[2];
+        }));
+    }
+    function hidList() {                          // hidden: one line per comment
+        return tbl(xl ? "HIDDEN AUTHOR" + TAB + "PAGE" + TAB + "SUBJECT" + TAB + "CONTENTS" : "HIDDEN LIST", H.map(function (a) {
+            var f = [clean(a.author), xl ? a.page + 1 : "p" + (a.page + 1), clean(a.subject), clean(a.contents)];
+            if (!xl && f[3].length > 40) f[3] = f[3].slice(0, 37) + "...";
+            return f.join(xl ? TAB : "_");
+        }));
+    }
+    function build(excel) {
+        xl = excel;
+        return ["Total" + (xl ? TAB : "_") + A.length, ""].concat(
+            sec("SUBJECT", count(su)),
+            matrix(),
+            sec("FLAGS", [["Hidden",       nn(hidden)],
+                          ["Non-printing", nn(function (a) { return !a.print; })],
+                          ["Locked",       nn(function (a) { return a.lock; })],
+                          ["Empty text",   nn(function (a) { return clean(a.contents) == "(none)"; })]]),
+            sec("SAME CONTENTS (2+)", count(function (a) { return a.contents; }, 0, 1)
+                .filter(function (r) { return r[1] > 1 && r[0] != "(none)"; })),
+            sec("AUTHOR",  count(au)),
+            sec("TYPE",    count(function (a) { return a.type; })),
+            hidPage(),
+            sec("PAGE",    count(function (a) { return a.page + 1; }, 1), "p"),
+            hidList()
+        ).join(NL).replace(/\s+$/, "");
+    }
+
+    var text = { read: build(false), xls: build(true) };
+    app.execDialog({
+        initialize: function (d) { d.load({ txt1: text.read }); },
+        btn1: function (d) { d.load({ txt1: text.read }); },
+        btn2: function (d) { d.load({ txt1: text.xls }); },
+        description: { name: "Summary", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" }
+            ]},
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }
+        ] }] }
+    });
+}},
+
+
+
+
+
+
+
+
+
+
+
 { name: "hidComments", run: function () {
     this.syncAnnotScan();
     var t = (this.getAnnots() || []).filter(function (a) {
@@ -695,4 +809,23 @@ var actions = [
 }},
 
 
-
+];
+var menu = [], groups = {};
+actions.forEach(function (a) {
+    if (a.name === "-") { menu.push("-"); return; }
+    if (!a.group) { menu.push(a.name); return; }
+    if (!groups[a.group]) {
+        groups[a.group] = [a.group];   // first element = submenu title
+        menu.push(groups[a.group]);
+    }
+    groups[a.group].push(a.name);
+});
+var choice = app.popUpMenu.apply(app, menu);
+if (choice !== null) {
+    for (var j = 0; j < actions.length; j++) {
+        if (actions[j].name === choice) {
+            actions[j].run.call(this);
+            break;
+        }
+    }
+}
