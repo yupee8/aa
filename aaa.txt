@@ -1,22 +1,1391 @@
-var actions = [
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+File List Editor - an "Everything" (voidtools) style file list editor in Python.
 
-];
-var menu = [], groups = {};
-actions.forEach(function (a) {
-    if (a.name === "-") { menu.push("-"); return; }
-    if (!a.group) { menu.push(a.name); return; }
-    if (!groups[a.group]) {
-        groups[a.group] = [a.group];   // first element = submenu title
-        menu.push(groups[a.group]);
-    }
-    groups[a.group].push(a.name);
-});
-var choice = app.popUpMenu.apply(app, menu);
-if (choice !== null) {
-    for (var j = 0; j < actions.length; j++) {
-        if (actions[j].name === choice) {
-            actions[j].run.call(this);
-            break;
-        }
-    }
-}
+Run:      python filelist_editor.py            (or pythonw to hide the console)
+          python filelist_editor.py list.efu   (open a saved list)
+Needs:    Python 3.8+ with tkinter.
+Optional: pip install tkinterdnd2   (drag & drop; the app offers to install it)
+
+* Lists are saved in Everything's own .efu format, so Everything can open them
+  and you can open Everything's .efu lists here. A plain .txt path list works too.
+* No file locks: the app only calls os.stat() on files and never keeps a file or
+  folder handle open (no directory watchers either), so you can rename, move or
+  delete files while they are in the list. "Live" mode simply re-checks sizes and
+  dates every second or so in a background thread.
+"""
+import csv
+import datetime
+import fnmatch
+import importlib
+import io
+import json
+import operator
+import os
+import queue
+import re
+import stat
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import tkinter as tk
+import tkinter.font as tkfont
+from tkinter import filedialog, messagebox, ttk
+
+APP = "File List Editor"
+IS_WIN = sys.platform.startswith("win")
+IS_MAC = sys.platform == "darwin"
+SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".filelist_editor.json")
+LIVE_INTERVAL = 1.5            # seconds between live checks (auto-slows on huge lists)
+EPOCH_DIFF = 11644473600       # seconds between 1601-01-01 and 1970-01-01 (FILETIME)
+EFU_HEADER = "Filename,Size,Date Modified,Date Created,Attributes"
+
+# ----------------------------------------------------------------- dark palette
+BG, PANEL, HOVER = "#1e1f22", "#2b2d30", "#3a3c41"
+FIELD, BORDER, FG, MUTED = "#26282b", "#43454a", "#dfe1e5", "#868a91"
+SEL, ACCENT, STRIPE = "#2b5797", "#4a88f0", "#222427"
+FOLDER_FG, MISSING_FG = "#e0c27a", "#b06060"
+
+COLS = (  # id, title, width, anchor
+    ("name", "Name", 170, "w"),
+    ("path", "Path", 250, "w"),
+    ("size", "Size", 70, "e"),
+    ("dm", "Date Modified", 142, "w"),
+)
+DROP_MODES = (
+    ("ask", "Ask every time"),
+    ("items", "Dragged items only"),
+    ("items_sub", "Dragged items + files from subfolders"),
+    ("sub_only", "Files from subfolders only"),
+)
+HELP = """Search box syntax (same ideas as Everything)
+
+  word1 word2        both words      (AND)
+  word1|word2        either word     (OR)
+  !word              exclude word
+  "exact phrase"
+  *.pdf   report??   wildcards (match the whole name)
+  ext:pdf;docx       by extension
+  size:>10mb   size:1kb..5mb   size:<=500kb
+  dm:today   dm:yesterday   dm:thisweek   dm:thismonth
+  dm:2024   dm:2024-05   dm:>2024-01-01   dm:last7days
+  file:   folder:    only files / only folders
+  path:projects      match inside the full path
+  regex:^inv.*\\d+$   regular expression
+
+Tip: tick "Match Path" in the menu to search full paths."""
+
+
+# ================================================================== helpers
+def ts_to_ft(ts):
+    return "" if ts is None else str(int(round((ts + EPOCH_DIFF) * 1e7)))
+
+
+def ft_to_ts(s):
+    s = (s or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        v = int(s)
+        return v / 1e7 - EPOCH_DIFF if v > 10 ** 12 else None
+    try:
+        return datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def fmt_size(n):
+    if n is None:
+        return ""
+    if n < 1024:
+        return "%d B" % n
+    n = float(n)
+    for unit in ("KB", "MB", "GB", "TB"):
+        n /= 1024.0
+        if n < 1024 or unit == "TB":
+            return ("%.0f %s" if n >= 100 else "%.1f %s") % (n, unit)
+
+
+def fmt_date(ts):
+    if ts is None:
+        return ""
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+_NUM = re.compile(r"(\d+)")
+
+
+def nat(s):
+    """Natural sort key: file2 < file10."""
+    return [int(p) if i & 1 else p for i, p in enumerate(_NUM.split(s.lower()))]
+
+
+def stat_row(path, st):
+    is_dir = stat.S_ISDIR(st.st_mode)
+    attrs = getattr(st, "st_file_attributes", None)
+    if attrs is None:
+        attrs = 16 if is_dir else 32
+    ctime = getattr(st, "st_birthtime", st.st_ctime)
+    return (path, is_dir, None if is_dir else st.st_size, st.st_mtime, ctime, attrs)
+
+
+def walk_files(top):
+    """Yield (path, stat) for every file below top. Holds no handles afterwards."""
+    stack = [top]
+    while stack:
+        d = stack.pop()
+        try:
+            with os.scandir(d) as it:
+                for de in it:
+                    try:
+                        if de.is_dir(follow_symlinks=False):
+                            stack.append(de.path)
+                        else:
+                            yield de.path, de.stat()
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+
+def parse_efu(text):
+    """Parse an Everything .efu file into row tuples."""
+    rd = csv.reader(io.StringIO(text))
+    hdr = next(rd, None) or []
+    cols = {h.strip().lower(): i for i, h in enumerate(hdr)}
+    fi = cols.get("filename", 0)
+
+    def cell(row, name):
+        i = cols.get(name)
+        return row[i].strip() if i is not None and i < len(row) else ""
+
+    rows = []
+    for row in rd:
+        if not row or fi >= len(row) or not row[fi].strip():
+            continue
+        size_s = cell(row, "size")
+        size = int(size_s) if size_s.isdigit() else None
+        attrs_s = cell(row, "attributes")
+        attrs = int(attrs_s) if attrs_s.isdigit() else None
+        is_dir = bool(attrs & 16) if attrs is not None else size is None
+        if attrs is None:
+            attrs = 16 if is_dir else 32
+        rows.append((row[fi].strip(), is_dir, size, ft_to_ts(cell(row, "date modified")),
+                     ft_to_ts(cell(row, "date created")), attrs))
+    return rows
+
+
+def enable_dpi():
+    if IS_WIN:
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
+
+
+def dark_titlebar(win):
+    if not IS_WIN:
+        return
+    try:
+        import ctypes
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        val = ctypes.c_int(1)
+        for attr in (20, 19):
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
+                break
+    except Exception:
+        pass
+
+
+def make_root():
+    """Create the Tk root, using tkinterdnd2 for drag & drop when available."""
+    def try_dnd():
+        from tkinterdnd2 import TkinterDnD, DND_FILES
+        return TkinterDnD.Tk(), DND_FILES
+    try:
+        return try_dnd()
+    except Exception:
+        pass
+    tmp = tk.Tk()
+    tmp.withdraw()
+    if messagebox.askyesno(APP, "Drag & drop needs the small 'tkinterdnd2' package.\n\n"
+                                "Install it now with pip?"):
+        try:
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "tkinterdnd2"],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL)
+            importlib.invalidate_caches()
+            tmp.destroy()
+            return try_dnd()
+        except Exception as ex:
+            messagebox.showwarning(APP, "Could not install tkinterdnd2:\n%s\n\n"
+                                        "Drag & drop is disabled (use the menu to add files)." % ex)
+    try:
+        tmp.destroy()
+    except Exception:
+        pass
+    return tk.Tk(), None
+
+
+# ============================================================ search / filter
+FUNCS = ("ext", "size", "dm", "path", "name", "regex", "file", "files", "folder", "folders")
+TOKEN_RE = re.compile(r'(?:[^\s"]|"[^"]*"?)+')
+UNITS = {"": 1, "b": 1, "k": 1 << 10, "kb": 1 << 10, "m": 1 << 20, "mb": 1 << 20,
+         "g": 1 << 30, "gb": 1 << 30, "t": 1 << 40, "tb": 1 << 40}
+OPS = {">": operator.gt, ">=": operator.ge, "<": operator.lt, "<=": operator.le, "=": operator.eq}
+INF = float("inf")
+
+
+def _parse_size(s):
+    m = re.fullmatch(r"([\d.]+)\s*([a-z]*)", s.strip().lower())
+    if not m or m.group(2) not in UNITS:
+        raise ValueError(s)
+    return float(m.group(1)) * UNITS[m.group(2)]
+
+
+def _size_pred(expr):
+    expr = expr.strip().lower()
+    if ".." in expr:
+        a, b = expr.split("..", 1)
+        lo = _parse_size(a) if a.strip() else 0
+        hi = _parse_size(b) if b.strip() else INF
+        return lambda e: e.size is not None and lo <= e.size <= hi
+    m = re.match(r"(>=|<=|>|<|=)?\s*(.*)", expr)
+    f, val = OPS[m.group(1) or "="], _parse_size(m.group(2))
+    return lambda e: e.size is not None and f(e.size, val)
+
+
+def _period(s):
+    s = s.strip().lower()
+    now = datetime.datetime.now()
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    D = datetime.timedelta
+    if s == "today":
+        lo, hi = day, day + D(days=1)
+    elif s == "yesterday":
+        lo, hi = day - D(days=1), day
+    elif s == "thisweek":
+        lo = day - D(days=day.weekday())
+        hi = lo + D(days=7)
+    elif s == "thismonth":
+        lo = day.replace(day=1)
+        hi = (lo + D(days=32)).replace(day=1)
+    elif s == "thisyear":
+        lo = day.replace(month=1, day=1)
+        hi = lo.replace(year=lo.year + 1)
+    else:
+        m = re.fullmatch(r"last(\d+)(hour|day|week|month|year)s?", s)
+        if m:
+            secs = {"hour": 3600, "day": 86400, "week": 604800,
+                    "month": 2592000, "year": 31536000}[m.group(2)]
+            return now.timestamp() - int(m.group(1)) * secs, INF
+        m = re.fullmatch(r"(\d{4})(?:-(\d{1,2}))?(?:-(\d{1,2}))?", s)
+        if not m:
+            raise ValueError(s)
+        y, mo, d = int(m.group(1)), m.group(2), m.group(3)
+        if d:
+            lo = datetime.datetime(y, int(mo), int(d))
+            hi = lo + D(days=1)
+        elif mo:
+            lo = datetime.datetime(y, int(mo), 1)
+            hi = (lo + D(days=32)).replace(day=1)
+        else:
+            lo, hi = datetime.datetime(y, 1, 1), datetime.datetime(y + 1, 1, 1)
+    return lo.timestamp(), hi.timestamp()
+
+
+def _date_pred(expr):
+    expr = expr.strip().lower()
+    if ".." in expr:
+        a, b = expr.split("..", 1)
+        lo = _period(a)[0] if a.strip() else -INF
+        hi = _period(b)[1] if b.strip() else INF
+    else:
+        m = re.match(r"(>=|<=|>|<|=)?\s*(.*)", expr)
+        op = m.group(1) or "="
+        lo, hi = _period(m.group(2))
+        if op == ">":
+            lo, hi = hi, INF
+        elif op == ">=":
+            hi = INF
+        elif op == "<":
+            lo, hi = -INF, lo
+        elif op == "<=":
+            lo = -INF
+    return lambda e: e.mtime is not None and lo <= e.mtime < hi
+
+
+def _term(tok, match_path):
+    neg = False
+    while tok.startswith("!"):
+        neg, tok = not neg, tok[1:]
+    tok = tok.replace('"', "")
+    if not tok:
+        return None
+    key, sep, val = tok.partition(":")
+    k, v = key.lower(), val.strip()
+    try:
+        if sep and k in FUNCS:
+            if k in ("file", "files"):
+                pred = lambda e: not e.is_dir
+            elif k in ("folder", "folders"):
+                pred = lambda e: e.is_dir
+            elif not v:
+                return None                       # still typing, e.g. "ext:"
+            elif k == "ext":
+                exts = {x.strip().lstrip(".").lower() for x in re.split(r"[;,]", v) if x.strip()}
+                pred = lambda e: e.ext in exts
+            elif k == "size":
+                pred = _size_pred(v)
+            elif k == "dm":
+                pred = _date_pred(v)
+            elif k == "path":
+                s = v.lower().replace("/", "\\") if IS_WIN else v.lower()
+                pred = lambda e: s in e.lpath
+            elif k == "name":
+                s = v.lower()
+                pred = lambda e: s in e.lname
+            else:                                  # regex
+                rx = re.compile(v, re.I)
+                pred = lambda e: rx.search(e.path if match_path else e.name) is not None
+        else:
+            s = tok.lower()
+            pathy = match_path or "/" in tok or "\\" in tok
+            if IS_WIN:
+                s = s.replace("/", "\\")
+            if "*" in s or "?" in s:
+                rx = re.compile(fnmatch.translate(s))
+                pred = lambda e: rx.match(e.lpath if pathy else e.lname) is not None
+            elif pathy:
+                pred = lambda e: s in e.lpath
+            else:
+                pred = lambda e: s in e.lname
+    except (ValueError, re.error, KeyError):
+        return None                                # ignore half-typed / invalid terms
+    if neg:
+        inner = pred
+        pred = lambda e: not inner(e)
+    return pred
+
+
+def compile_filter(text, match_path=False):
+    """Return a predicate(entry) or None for an empty query."""
+    groups, or_next = [], False
+    for tok in TOKEN_RE.findall(text):
+        if tok == "|":
+            or_next = True
+            continue
+        quoted = '"' in tok
+        parts = [tok] if quoted else [p for p in tok.split("|") if p]
+        lead = not quoted and tok.startswith("|")
+        trail = not quoted and tok.endswith("|")
+        preds = [p for p in (_term(x, match_path) for x in parts) if p]
+        if lead:
+            or_next = True
+        if preds:
+            if or_next and groups:
+                groups[-1].extend(preds)
+            else:
+                groups.append(preds)
+        or_next = trail
+    if not groups:
+        return None
+    if len(groups) == 1 and len(groups[0]) == 1:
+        return groups[0][0]
+    return lambda e: all(any(p(e) for p in g) for g in groups)
+
+
+# ================================================================== model
+class Entry:
+    __slots__ = ("uid", "path", "key", "name", "parent", "ext", "lname", "lpath", "size",
+                 "mtime", "ctime", "attrs", "is_dir", "missing", "_nk", "_pk")
+
+    def __init__(self, uid, path, is_dir, size, mtime, ctime, attrs):
+        self.uid, self.path = uid, path
+        self.key = os.path.normcase(path)
+        self.parent, self.name = os.path.split(path)
+        if not self.name:                      # drive root such as C:\
+            self.name, self.parent = path, ""
+        self.lname, self.lpath = self.name.lower(), path.lower()
+        self.ext = "" if is_dir else os.path.splitext(self.name)[1][1:].lower()
+        self.size = None if is_dir else size
+        self.mtime, self.ctime, self.attrs = mtime, ctime, attrs
+        self.is_dir, self.missing = is_dir, False
+        self._nk = self._pk = None
+
+    @property
+    def nkey(self):
+        if self._nk is None:
+            self._nk = nat(self.name)
+        return self._nk
+
+    @property
+    def pkey(self):
+        if self._pk is None:
+            self._pk = nat(self.parent)
+        return self._pk
+
+
+# ================================================================== dialog
+class DropDialog(tk.Toplevel):
+    CHOICES = (("items", "Dragged items only"),
+               ("items_sub", "Dragged items + files from subfolders"),
+               ("sub_only", "Files from subfolders only"))
+
+    def __init__(self, parent, nfolders):
+        super().__init__(parent)
+        self.result = None
+        self.withdraw()
+        self.title("Add folder")
+        self.configure(bg=BG)
+        self.resizable(False, False)
+        self.transient(parent)
+        ttk.Label(self, text="%d folder%s dropped. What should be added?"
+                  % (nfolders, "" if nfolders == 1 else "s"),
+                  padding=(12, 10, 12, 4)).pack(anchor="w")
+        for i, (val, text) in enumerate(self.CHOICES, 1):
+            ttk.Button(self, text="%d.  %s" % (i, text), style="Dlg.TButton",
+                       command=lambda v=val: self._pick(v)).pack(fill="x", padx=12, pady=2)
+            self.bind(str(i), lambda e, v=val: self._pick(v))
+        ttk.Button(self, text="Cancel", style="Dlg.TButton",
+                   command=self.destroy).pack(fill="x", padx=12, pady=(2, 12))
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.update_idletasks()
+        x = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_reqwidth()) // 2
+        y = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_reqheight()) // 3
+        self.geometry("+%d+%d" % (max(0, x), max(0, y)))
+        dark_titlebar(self)
+        self.deiconify()
+        try:
+            self.wait_visibility()
+            self.grab_set()
+        except tk.TclError:
+            pass
+        self.focus_set()
+
+    def _pick(self, val):
+        self.result = val
+        self.destroy()
+
+    def show(self):
+        self.wait_window(self)
+        return self.result
+
+
+# ==================================================================== app
+class App:
+    def __init__(self, root, dnd, cfg):
+        self.root, self.dnd, self.cfg = root, dnd, cfg
+        self.scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
+        self.font = tkfont.nametofont("TkDefaultFont")
+        self.font.configure(size=9)
+
+        # model / view state
+        self.entries, self.by_uid, self.index, self.view = [], {}, set(), []
+        self.uid_seq = 0
+        self.pred, self.last_q = None, ""
+        self.sort_col = cfg.get("sort_col", "name") if cfg.get("sort_col") in ("name", "path", "size", "dm") else "name"
+        self.sort_desc = bool(cfg.get("sort_desc", False))
+        self.file_path, self.dirty = None, False
+
+        # background work
+        self.q = queue.Queue()
+        self.scanning = 0
+        self._added_total = 0
+        self._clean_after_scan = False
+        self._resort_pending = False
+        self._last_rebuild = 0.0
+        self.live_on = bool(cfg.get("live", True))
+        self.stopping = False
+        self.wake = threading.Event()
+
+        # ui bookkeeping
+        self._ecache, self._pw, self._tw = {}, 0, 0
+        self._ph = False
+        self._qjob = self._rjob = self._flash_job = None
+        self._flash_text = None
+
+        self._style()
+        self._build()
+        self._menus()
+        self._bind()
+        self._mark_heading()
+        self._ph_show()
+        if self.dnd:
+            self._register_drop(root)
+        else:
+            self.flash("Drag & drop disabled - run: pip install tkinterdnd2", 9000)
+
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.update_idletasks()
+        dark_titlebar(root)
+        self._pw = int(self.tree.column("path", "width"))
+        self._update_title()
+        self._update_status()
+        threading.Thread(target=self._watch, daemon=True).start()
+        self._pump()
+
+    def S(self, n):
+        return int(round(n * self.scale))
+
+    # ------------------------------------------------------------- styling
+    def _style(self):
+        r, S = self.root, self.S
+        r.configure(bg=BG)
+        st = ttk.Style(r)
+        st.theme_use("clam")
+        st.configure(".", background=BG, foreground=FG, fieldbackground=FIELD, bordercolor=BORDER,
+                     lightcolor=BG, darkcolor=BG, troughcolor=BG, focuscolor=BG, font=self.font)
+        st.configure("TFrame", background=BG)
+        st.configure("TLabel", background=BG, foreground=FG)
+        st.configure("TButton", background=PANEL, foreground=FG, bordercolor=BORDER,
+                     lightcolor=PANEL, darkcolor=PANEL, focuscolor=PANEL, padding=(S(8), S(2)))
+        st.map("TButton", background=[("pressed", ACCENT), ("active", HOVER)],
+               lightcolor=[("pressed", ACCENT), ("active", HOVER)],
+               darkcolor=[("pressed", ACCENT), ("active", HOVER)])
+        st.configure("Dlg.TButton", anchor="w", padding=(S(10), S(4)))
+        st.configure("TEntry", fieldbackground=FIELD, foreground=FG, insertcolor=FG,
+                     bordercolor=BORDER, lightcolor=FIELD, darkcolor=FIELD, padding=S(3))
+        st.map("TEntry", bordercolor=[("focus", ACCENT)], lightcolor=[("focus", ACCENT)],
+               darkcolor=[("focus", ACCENT)])
+        st.configure("TCheckbutton", background=BG, foreground=FG, indicatorbackground=FIELD,
+                     indicatorforeground=FG, focuscolor=BG)
+        st.map("TCheckbutton", background=[("active", BG)],
+               indicatorbackground=[("selected", ACCENT), ("active", HOVER)])
+        for orient in ("Vertical", "Horizontal"):
+            st.configure(orient + ".TScrollbar", background=PANEL, troughcolor=BG, bordercolor=BG,
+                         arrowcolor=MUTED, lightcolor=PANEL, darkcolor=PANEL, gripcount=0,
+                         arrowsize=S(12))
+            st.map(orient + ".TScrollbar", background=[("active", HOVER), ("pressed", ACCENT)])
+        rh = self.font.metrics("linespace") + S(5)
+        st.configure("Treeview", background=BG, fieldbackground=BG, foreground=FG, borderwidth=0,
+                     bordercolor=BG, lightcolor=BG, darkcolor=BG, rowheight=rh, font=self.font)
+        st.map("Treeview", background=[("selected", SEL)], foreground=[("selected", "#ffffff")])
+        st.configure("Treeview.Heading", background=PANEL, foreground=FG, relief="flat",
+                     bordercolor=BORDER, lightcolor=PANEL, darkcolor=PANEL,
+                     padding=(S(5), S(2)), font=self.font)
+        st.map("Treeview.Heading", background=[("active", HOVER)])
+        st.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+
+    # ------------------------------------------------------------------ ui
+    def _build(self):
+        r, S = self.root, self.S
+        r.title(APP)
+        geo = self.cfg.get("geometry", "")
+        if not re.fullmatch(r"\d+x\d+([+-]-?\d+){0,2}", geo or ""):
+            geo = "%dx%d" % (S(660), S(380))
+        r.geometry(geo)
+        r.minsize(S(400), S(200))
+
+        self.live_var = tk.BooleanVar(value=self.live_on)
+        self.mp_var = tk.BooleanVar(value=bool(self.cfg.get("match_path", False)))
+        dm = self.cfg.get("drop_mode", "ask")
+        self.drop_var = tk.StringVar(value=dm if dm in dict(DROP_MODES) else "ask")
+
+        # status bar (packed first so it keeps its place at the bottom)
+        bar = ttk.Frame(r, padding=(S(6), S(2)))
+        bar.pack(side="bottom", fill="x")
+        self.lbl_count = ttk.Label(bar, text="", foreground=MUTED)
+        self.lbl_count.pack(side="left")
+        self.lbl_path = ttk.Label(bar, text="", width=1, anchor="e", foreground=MUTED)
+        self.lbl_path.pack(side="left", fill="x", expand=True, padx=(S(10), 0))
+
+        # top bar: search box + buttons
+        top = ttk.Frame(r, padding=(S(4), S(4), S(4), S(3)))
+        top.pack(side="top", fill="x")
+        self.q_var = tk.StringVar()
+        self.entry = ttk.Entry(top, textvariable=self.q_var)
+        self.entry.pack(side="left", fill="x", expand=True)
+        ttk.Button(top, text="Refresh", command=self.refresh).pack(side="left", padx=(S(4), 0))
+        ttk.Checkbutton(top, text="Live", variable=self.live_var,
+                        command=self._toggle_live).pack(side="left", padx=(S(6), S(2)))
+        ttk.Button(top, text="Save", command=self.save).pack(side="left", padx=(S(2), 0))
+        self.btn_menu = ttk.Button(top, text="\u2630", width=3, command=self._popup_main)
+        self.btn_menu.pack(side="left", padx=(S(4), 0))
+
+        # list
+        mid = ttk.Frame(r)
+        mid.pack(side="top", fill="both", expand=True)
+        mid.rowconfigure(0, weight=1)
+        mid.columnconfigure(0, weight=1)
+        t = self.tree = ttk.Treeview(mid, columns=[c[0] for c in COLS], show="headings",
+                                     selectmode="extended")
+        for cid, title, w, anc in COLS:
+            t.heading(cid, text=title, anchor=anc, command=lambda c=cid: self.sort_by(c))
+            width = self.cfg.get("widths", {}).get(cid, S(w))
+            t.column(cid, width=int(width), minwidth=S(40), anchor=anc, stretch=False)
+        vsb = ttk.Scrollbar(mid, orient="vertical", command=t.yview)
+        hsb = ttk.Scrollbar(mid, orient="horizontal", command=t.xview)
+
+        def hset(lo, hi):
+            if float(lo) <= 0.0 and float(hi) >= 1.0:
+                hsb.grid_remove()
+            else:
+                hsb.grid()
+            hsb.set(lo, hi)
+        t.configure(yscrollcommand=vsb.set, xscrollcommand=hset)
+        t.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        hsb.grid_remove()
+        t.tag_configure("odd", background=STRIPE)
+        t.tag_configure("folder", foreground=FOLDER_FG)
+        t.tag_configure("missing", foreground=MISSING_FG)
+
+    def _mk_menu(self):
+        return tk.Menu(self.root, tearoff=0, bg=PANEL, fg=FG, activebackground=SEL,
+                       activeforeground="#ffffff", disabledforeground=MUTED, bd=0,
+                       relief="flat", selectcolor=FG)
+
+    def _menus(self):
+        m = self.main_menu = self._mk_menu()
+        m.add_command(label="Add Files\u2026", command=self.add_files_dialog)
+        m.add_command(label="Add Folder\u2026", command=self.add_folder_dialog)
+        m.add_separator()
+        m.add_command(label="Open File List\u2026", accelerator="Ctrl+O", command=self.open_list)
+        m.add_command(label="Save File List", accelerator="Ctrl+S", command=self.save)
+        m.add_command(label="Save File List As\u2026", accelerator="Ctrl+Shift+S", command=self.save_as)
+        m.add_command(label="Save Shown Results As\u2026", command=lambda: self.save_as(shown=True))
+        m.add_command(label="Clear List", command=self.clear_list)
+        m.add_separator()
+        m.add_checkbutton(label="Live Update", variable=self.live_var, command=self._toggle_live)
+        m.add_checkbutton(label="Match Path", variable=self.mp_var,
+                          command=lambda: self._apply_filter(force=True))
+        sub = self._mk_menu()
+        for val, label in DROP_MODES:
+            sub.add_radiobutton(label=label, value=val, variable=self.drop_var)
+        m.add_cascade(label="When a Folder Is Dropped", menu=sub)
+        m.add_separator()
+        m.add_command(label="Search Syntax Help", command=self.show_help)
+        m.add_command(label="Exit", command=self.on_close)
+
+        c = self.row_menu = self._mk_menu()
+        c.add_command(label="Open", accelerator="Enter", command=self.open_selected)
+        c.add_command(label="Open Folder Location", accelerator="Ctrl+Enter",
+                      command=self.reveal_selected)
+        c.add_separator()
+        c.add_command(label="Copy Full Path", accelerator="Ctrl+C", command=lambda: self.copy("path"))
+        c.add_command(label="Copy Name", command=lambda: self.copy("name"))
+        c.add_command(label="Copy Folder Path", command=lambda: self.copy("folder"))
+        c.add_separator()
+        c.add_command(label="Select All", accelerator="Ctrl+A", command=self.select_all)
+        c.add_command(label="Remove from List", accelerator="Del", command=self.remove_selected)
+
+    def _bind(self):
+        r, t, e = self.root, self.tree, self.entry
+        t.bind("<Double-1>", self._dbl)
+        t.bind("<Return>", lambda ev: self.open_selected())
+        t.bind("<Control-Return>", lambda ev: self.reveal_selected())
+        t.bind("<Delete>", lambda ev: self.remove_selected())
+        t.bind("<Control-a>", lambda ev: (self.select_all(), "break")[1])
+        t.bind("<Control-c>", lambda ev: (self.copy("path"), "break")[1])
+        t.bind("<Button-3>", self._ctx)
+        if IS_MAC:
+            t.bind("<Button-2>", self._ctx)
+        t.bind("<<TreeviewSelect>>", lambda ev: self._update_status())
+        t.bind("<ButtonRelease-1>", lambda ev: self._reelide())
+        t.bind("<B1-Motion>", self._drag_resize)
+        t.bind("<Configure>", self._on_tree_cfg)
+        r.bind("<Control-f>", lambda ev: (self.entry.focus_set(), self.entry.select_range(0, "end"), "break")[2])
+        r.bind("<F5>", lambda ev: self.refresh())
+        r.bind("<Control-s>", lambda ev: self.save())
+        r.bind("<Control-Shift-S>", lambda ev: self.save_as())
+        r.bind("<Control-o>", lambda ev: self.open_list())
+        e.bind("<FocusIn>", self._ph_hide)
+        e.bind("<FocusOut>", self._ph_show)
+        e.bind("<Escape>", lambda ev: self.q_var.set(""))
+        e.bind("<Down>", lambda ev: self._focus_tree())
+        e.bind("<Return>", lambda ev: self._focus_tree())
+        e.bind("<Control-a>", lambda ev: (e.select_range(0, "end"), e.icursor("end"), "break")[2])
+        self.q_var.trace_add("write", self._on_query)
+
+    def _register_drop(self, w):
+        try:
+            w.drop_target_register(self.dnd)
+            w.dnd_bind("<<Drop>>", self._on_drop)
+        except Exception:
+            pass
+        for c in w.winfo_children():
+            self._register_drop(c)
+
+    # ------------------------------------------------------ search placeholder
+    def _ph_show(self, *_):
+        if not self.q_var.get():
+            self._ph = True
+            self.q_var.set("Search   (e.g.  ext:pdf  size:>1mb  !temp)")
+            self.entry.configure(foreground=MUTED)
+
+    def _ph_hide(self, *_):
+        if self._ph:
+            self._ph = False
+            self.q_var.set("")
+            self.entry.configure(foreground=FG)
+
+    def _focus_tree(self):
+        kids = self.tree.get_children()
+        if kids:
+            if not self.tree.selection():
+                self.tree.selection_set(kids[0])
+                self.tree.focus(kids[0])
+            self.tree.focus_set()
+        return "break"
+
+    # ------------------------------------------------------------ elision
+    def elide_left(self, text, avail):
+        """Shorten text from the LEFT so the end of a path stays visible."""
+        f = self.font
+        w = f.measure(text)
+        if w <= avail:
+            return text
+        ell = "\u2026"
+        n = len(text)
+        k = max(0, min(n - 1, int(n * max(0, avail - f.measure(ell)) / w)))
+        while k > 0 and f.measure(ell + text[-k:]) > avail:
+            k -= 1
+        while k < n - 1 and f.measure(ell + text[-(k + 1):]) <= avail:
+            k += 1
+        return ell + text[-k:] if k else ell
+
+    def elided(self, parent):
+        s = self._ecache.get(parent)
+        if s is None:
+            s = self._ecache[parent] = self.elide_left(parent, self._pw - self.S(12))
+        return s
+
+    def _reelide(self):
+        """Re-shorten the Path column after its width changed."""
+        w = int(self.tree.column("path", "width"))
+        if w == self._pw:
+            return
+        self._pw = w
+        self._ecache.clear()
+        t = self.tree
+        for iid in t.get_children():
+            t.set(iid, "path", self.elided(self.by_uid[int(iid)].parent))
+
+    def _drag_resize(self, ev):
+        if len(self.view) <= 5000 and self.tree.identify_region(ev.x, ev.y) in ("separator", "heading"):
+            self._reelide()
+
+    def _on_tree_cfg(self, ev):
+        """Window resized: give/take the width change to the Path column (acts like
+        'stretch', but a width the user dragged out stays put)."""
+        t, w = self.tree, ev.width
+        if w > 50:
+            cur = int(t.column("path", "width"))
+            if not self._tw:                                   # first layout: fill the gap
+                total = sum(int(t.column(c[0], "width")) for c in COLS)
+                if w > total:
+                    t.column("path", width=cur + (w - total))
+            elif w != self._tw:
+                t.column("path", width=max(self.S(60), cur + (w - self._tw)))
+            self._tw = w
+        if self._rjob:
+            self.root.after_cancel(self._rjob)
+        self._rjob = self.root.after(60, self._reelide)
+
+    # --------------------------------------------------------------- list view
+    def _tags(self, e, i):
+        base = "missing" if e.missing else ("folder" if e.is_dir else "")
+        if base:
+            return (base, "odd") if i & 1 else (base,)
+        return ("odd",) if i & 1 else ()
+
+    def _sort_key(self):
+        c = self.sort_col
+        if c == "name":
+            return lambda e: e.nkey
+        if c == "path":
+            return lambda e: (e.pkey, e.nkey)
+        if c == "size":
+            return lambda e: (-1 if e.size is None else e.size, e.nkey)
+        return lambda e: (e.mtime or 0, e.nkey)
+
+    def _mark_heading(self):
+        for cid, title, _, _ in COLS:
+            arrow = (" \u25BC" if self.sort_desc else " \u25B2") if cid == self.sort_col else ""
+            self.tree.heading(cid, text=title + arrow)
+
+    def sort_by(self, col):
+        if col == self.sort_col:
+            self.sort_desc = not self.sort_desc
+        else:
+            self.sort_col, self.sort_desc = col, col in ("size", "dm")
+        self._mark_heading()
+        self.rebuild()
+        sel = self.tree.selection()
+        if sel:
+            self.tree.see(sel[0])
+
+    def rebuild(self, keep=True, reset_scroll=False):
+        t = self.tree
+        w = int(t.column("path", "width"))
+        if w != self._pw:
+            self._pw = w
+            self._ecache.clear()
+        sel = t.selection() if keep else ()
+        top = 0.0 if reset_scroll else t.yview()[0]
+        pred = self.pred
+        rows = [e for e in self.entries if pred(e)] if pred else list(self.entries)
+        rows.sort(key=self._sort_key(), reverse=self.sort_desc)
+        self.view = rows
+        kids = t.get_children()
+        if kids:
+            t.delete(*kids)
+        ins, el = t.insert, self.elided
+        for i, e in enumerate(rows):
+            ins("", "end", iid=str(e.uid),
+                values=(e.name, el(e.parent), fmt_size(e.size), fmt_date(e.mtime)),
+                tags=self._tags(e, i))
+        alive = [i for i in sel if t.exists(i)]
+        if alive:
+            t.selection_set(alive)
+        t.yview_moveto(top)
+        self._last_rebuild = time.time()
+        self._resort_pending = False
+        self._update_status()
+
+    def selected(self):
+        return [self.by_uid[int(i)] for i in self.tree.selection() if int(i) in self.by_uid]
+
+    def select_all(self):
+        self.tree.selection_set(self.tree.get_children())
+
+    # --------------------------------------------------------------- filtering
+    def _on_query(self, *_):
+        if self._ph:
+            return
+        if self._qjob:
+            self.root.after_cancel(self._qjob)
+        self._qjob = self.root.after(150, self._apply_filter)
+
+    def _apply_filter(self, force=False):
+        self._qjob = None
+        text = "" if self._ph else self.q_var.get()
+        if text == self.last_q and not force:
+            return
+        self.last_q = text
+        self.pred = compile_filter(text, self.mp_var.get())
+        self.rebuild(reset_scroll=True)
+
+    # --------------------------------------------------------------- status
+    def _update_title(self):
+        name = os.path.basename(self.file_path) if self.file_path else "Untitled"
+        self.root.title("%s%s - %s" % ("*" if self.dirty else "", name, APP))
+
+    def set_dirty(self, flag=True):
+        if self.dirty != flag:
+            self.dirty = flag
+            self._update_title()
+
+    def _update_status(self):
+        n, total = len(self.view), len(self.entries)
+        s = "%s objects" % format(total, ",") if n == total else "%s of %s" % (format(n, ","), format(total, ","))
+        k = len(self.tree.selection())
+        if k:
+            s += "  |  %s selected" % format(k, ",")
+        if self.scanning:
+            s += "  |  scanning\u2026"
+        self.lbl_count.configure(text=s)
+        self._show_selected_path()
+
+    def _set_path_label(self, text):
+        w = max(self.lbl_path.winfo_width() - 8, 100)
+        self.lbl_path.configure(text=self.elide_left(text, w))
+
+    def _show_selected_path(self):
+        if self._flash_text:
+            return
+        sel = self.tree.selection()
+        text = ""
+        if len(sel) == 1 and int(sel[0]) in self.by_uid:
+            text = self.by_uid[int(sel[0])].path
+        self._set_path_label(text)
+
+    def flash(self, text, ms=4000):
+        self._flash_text = text
+        self._set_path_label(text)
+        if self._flash_job:
+            self.root.after_cancel(self._flash_job)
+        self._flash_job = self.root.after(ms, self._end_flash)
+
+    def _end_flash(self):
+        self._flash_text = self._flash_job = None
+        self._show_selected_path()
+
+    # ------------------------------------------------------- adding entries
+    def _add_rows(self, rows):
+        n = 0
+        for path, is_dir, size, mtime, ctime, attrs in rows:
+            if not path:
+                continue
+            path = os.path.normpath(path)
+            key = os.path.normcase(path)
+            if key in self.index:
+                continue
+            self.uid_seq += 1
+            e = Entry(self.uid_seq, path, is_dir, size, mtime, ctime, attrs)
+            self.entries.append(e)
+            self.by_uid[e.uid] = e
+            self.index.add(key)
+            n += 1
+        if n:
+            self.set_dirty()
+        return n
+
+    def add_paths(self, paths, mode=None):
+        paths = [p for p in paths if p]
+        if not paths:
+            return
+        ndirs = sum(1 for p in paths if os.path.isdir(p))
+        if mode is None:
+            mode = "items"
+            if ndirs:
+                mode = self.drop_var.get()
+                if mode == "ask":
+                    mode = DropDialog(self.root, ndirs).show()
+                    if not mode:
+                        return
+        self.scanning += 1
+        threading.Thread(target=self._collect, args=(paths, mode), daemon=True).start()
+        self._update_status()
+
+    def _collect(self, paths, mode):
+        batch = []
+
+        def push(row):
+            batch.append(row)
+            if len(batch) >= 2000:
+                self.q.put(("add", batch[:]))
+                del batch[:]
+        try:
+            for p in paths:
+                p = os.path.abspath(p)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                if not stat.S_ISDIR(st.st_mode):
+                    push(stat_row(p, st))
+                    continue
+                if mode in ("items", "items_sub"):
+                    push(stat_row(p, st))
+                if mode in ("items_sub", "sub_only"):
+                    for fp, fst in walk_files(p):
+                        push(stat_row(fp, fst))
+        except Exception:
+            traceback.print_exc()
+        finally:
+            if batch:
+                self.q.put(("add", batch))
+            self.q.put(("done", None))
+
+    def _on_drop(self, ev):
+        paths = list(self.root.tk.splitlist(ev.data))
+        # leave the drop callback right away so the source (Explorer) is released
+        self.root.after(10, lambda: self.add_paths(paths))
+        return ev.action
+
+    def add_files_dialog(self):
+        files = filedialog.askopenfilenames(parent=self.root, title="Add files")
+        if files:
+            self.add_paths(list(files))
+
+    def add_folder_dialog(self):
+        d = filedialog.askdirectory(parent=self.root, title="Add folder", mustexist=True)
+        if d:
+            self.add_paths([d])
+
+    # -------------------------------------------------- remove / clear / reset
+    def remove_selected(self):
+        sel = {int(i) for i in self.tree.selection()}
+        if not sel:
+            return
+        for uid in sel:
+            e = self.by_uid.pop(uid, None)
+            if e:
+                self.index.discard(e.key)
+        self.entries = [e for e in self.entries if e.uid not in sel]
+        self.set_dirty()
+        self.rebuild()
+        self.flash("Removed %d item(s) from the list (files on disk untouched)" % len(sel))
+
+    def _reset(self):
+        self.entries, self.by_uid, self.index, self.view = [], {}, set(), []
+        self.tree.delete(*self.tree.get_children())
+        self.file_path = None
+        self.set_dirty(False)
+        self._update_title()
+        self._update_status()
+
+    def _confirm_discard(self):
+        if self.dirty and self.entries:
+            a = messagebox.askyesnocancel(APP, "Save changes to the file list?", parent=self.root)
+            if a is None:
+                return False
+            if a and not self.save():
+                return False
+        return True
+
+    def clear_list(self):
+        if self.entries and self._confirm_discard():
+            self._reset()
+
+    # ------------------------------------------------------------ open / save
+    def open_list(self):
+        if not self._confirm_discard():
+            return
+        p = filedialog.askopenfilename(
+            parent=self.root, title="Open file list",
+            filetypes=[("File lists", "*.efu *.txt *.csv"), ("All files", "*.*")])
+        if p:
+            self.load_list(p)
+
+    def load_list(self, path):
+        try:
+            with open(path, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
+                text = f.read()
+        except OSError as ex:
+            messagebox.showerror(APP, "Cannot open file:\n%s" % ex, parent=self.root)
+            return
+        self._reset()
+        if text.lstrip()[:8].lower() == "filename":
+            self._add_rows(parse_efu(text))
+            self.rebuild(reset_scroll=True)
+            self.refresh(quiet=True)           # fetch current sizes/dates, flag missing files
+        else:                                  # plain text list: one path per line
+            paths = [ln.strip().strip('"') for ln in text.splitlines() if ln.strip()]
+            self._clean_after_scan = True
+            self.add_paths(paths, mode="items")
+        self.file_path = path
+        self.set_dirty(False)
+        self._update_title()
+
+    def _write_list(self, path, entries):
+        tmp = path + ".tmp"
+        try:
+            if path.lower().endswith(".txt"):
+                with open(tmp, "w", encoding="utf-8", newline="") as f:
+                    f.write("".join(e.path + "\r\n" for e in entries))
+            else:
+                with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
+                    f.write(EFU_HEADER + "\r\n")
+                    for e in entries:
+                        f.write('"%s",%s,%s,%s,%s\r\n' % (
+                            e.path.replace('"', '""'), "" if e.size is None else e.size,
+                            ts_to_ft(e.mtime), ts_to_ft(e.ctime), e.attrs or (16 if e.is_dir else 32)))
+            os.replace(tmp, path)
+            return True
+        except OSError as ex:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            messagebox.showerror(APP, "Cannot save file:\n%s" % ex, parent=self.root)
+            return False
+
+    def save(self):
+        if not self.file_path:
+            return self.save_as()
+        if self._write_list(self.file_path, self.entries):
+            self.set_dirty(False)
+            self.flash("Saved %s (%s items)" % (os.path.basename(self.file_path), format(len(self.entries), ",")))
+            return True
+        return False
+
+    def save_as(self, shown=False):
+        p = filedialog.asksaveasfilename(
+            parent=self.root, title="Save shown results as" if shown else "Save file list as",
+            defaultextension=".efu",
+            initialfile=os.path.basename(self.file_path) if self.file_path and not shown else "",
+            filetypes=[("Everything file list", "*.efu"), ("Text path list", "*.txt"), ("All files", "*.*")])
+        if not p:
+            return False
+        ents = list(self.view) if shown else self.entries
+        if not self._write_list(p, ents):
+            return False
+        if not shown:
+            self.file_path = p
+            self.set_dirty(False)
+            self._update_title()
+        self.flash("Saved %s (%s items)" % (os.path.basename(p), format(len(ents), ",")))
+        return True
+
+    # ----------------------------------------------------- refresh / live mode
+    def refresh(self, quiet=False):
+        if not quiet:
+            self.flash("Refreshing\u2026", 8000)
+        self._quiet_refresh = quiet
+        self.wake.set()
+
+    def _toggle_live(self):
+        self.live_on = bool(self.live_var.get())
+        if self.live_on:
+            self.wake.set()
+        self.flash("Live update " + ("on" if self.live_on else "off"))
+
+    def _watch(self):
+        """Background thread: os.stat() every entry, report only what changed."""
+        interval = LIVE_INTERVAL
+        while True:
+            try:
+                forced = self.wake.wait(interval if self.live_on else None)
+                self.wake.clear()
+                if self.stopping:
+                    return
+                if not (forced or self.live_on):
+                    continue
+                t0 = time.time()
+                snap = list(self.entries)
+                ups = []
+                for e in snap:
+                    if self.stopping:
+                        return
+                    try:
+                        st = os.stat(e.path)
+                    except (FileNotFoundError, NotADirectoryError):
+                        if not e.missing:
+                            ups.append((e.uid, True, None, None, None, None, None))
+                        continue
+                    except OSError:
+                        continue                   # e.g. share offline: keep last known data
+                    _, is_dir, size, mtime, ctime, attrs = stat_row(e.path, st)
+                    if (e.missing or e.is_dir != is_dir or e.size != size or e.mtime is None
+                            or abs(e.mtime - mtime) > 1e-3):
+                        ups.append((e.uid, False, size, mtime, ctime, attrs, is_dir))
+                if ups:
+                    self.q.put(("upd", ups))
+                if forced and not getattr(self, "_quiet_refresh", False):
+                    self.q.put(("refreshed", (len(snap), len(ups))))
+                self._quiet_refresh = False
+                interval = max(LIVE_INTERVAL, (time.time() - t0) * 4)   # stay light on huge lists
+            except Exception:
+                traceback.print_exc()
+                time.sleep(2)
+
+    def _apply_updates(self, updates):
+        changed = []
+        for uid, missing, size, mtime, ctime, attrs, is_dir in updates:
+            e = self.by_uid.get(uid)
+            if not e:
+                continue
+            if missing:
+                e.missing = True
+            else:
+                e.missing, e.is_dir = False, is_dir
+                e.size, e.mtime, e.ctime, e.attrs = size, mtime, ctime, attrs
+            changed.append(e)
+        if not changed:
+            return
+        if len(changed) > 200:
+            self._resort_pending = True
+            return
+        t = self.tree
+        for e in changed:
+            iid = str(e.uid)
+            if t.exists(iid):
+                t.set(iid, "size", fmt_size(e.size))
+                t.set(iid, "dm", fmt_date(e.mtime))
+                t.item(iid, tags=self._tags(e, t.index(iid)))
+        if self.sort_col in ("size", "dm") or re.search(r"\b(size|dm):", self.last_q.lower()):
+            self._resort_pending = True
+
+    def _pump(self):
+        try:
+            self._pump_once()
+        except Exception:
+            traceback.print_exc()
+        finally:
+            if not self.stopping:
+                self.root.after(120, self._pump)
+
+    def _pump_once(self):
+        added, updates, finished = 0, [], 0
+        try:
+            for _ in range(500):
+                kind, data = self.q.get_nowait()
+                if kind == "add":
+                    n = self._add_rows(data)
+                    added += n
+                    self._added_total += n
+                elif kind == "upd":
+                    updates.extend(data)
+                elif kind == "done":
+                    finished += 1
+                elif kind == "refreshed":
+                    total, nch = data
+                    self.flash("Refreshed %s items - %s" % (
+                        format(total, ","), ("%d changed" % nch) if nch else "no changes"))
+        except queue.Empty:
+            pass
+        if updates:
+            self._apply_updates(updates)
+        if finished:
+            self.scanning = max(0, self.scanning - finished)
+            if not self.scanning:
+                if self._clean_after_scan:
+                    self.set_dirty(False)
+                    self._clean_after_scan = False
+                if self._added_total:
+                    self.flash("Added %s item(s)" % format(self._added_total, ","))
+                self._added_total = 0
+        now = time.time()
+        due = self._resort_pending and now - self._last_rebuild >= max(0.5, len(self.entries) / 20000.0)
+        if finished or due or (added and (not self.scanning or now - self._last_rebuild > 1.5)):
+            self.rebuild()
+        elif added or updates:
+            self._update_status()
+
+    # ------------------------------------------------------- open / copy / ...
+    def _dbl(self, ev):
+        if self.tree.identify_row(ev.y):
+            self.open_selected()
+
+    def _ctx(self, ev):
+        iid = self.tree.identify_row(ev.y)
+        if iid:
+            if iid not in self.tree.selection():
+                self.tree.selection_set(iid)
+            self.tree.focus(iid)
+            menu = self.row_menu
+        else:
+            menu = self.main_menu
+        try:
+            menu.tk_popup(ev.x_root, ev.y_root)
+        finally:
+            menu.grab_release()
+
+    def _popup_main(self):
+        b = self.btn_menu
+        try:
+            self.main_menu.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
+        finally:
+            self.main_menu.grab_release()
+
+    def open_path(self, path):
+        try:
+            if IS_WIN:
+                os.startfile(path)               # ShellExecute: opens, never locks
+            elif IS_MAC:
+                subprocess.Popen(["open", path])
+            else:
+                subprocess.Popen(["xdg-open", path])
+        except Exception as ex:
+            self.flash("Cannot open: %s" % ex)
+
+    def open_selected(self):
+        es = self.selected()
+        if len(es) > 10 and not messagebox.askyesno(APP, "Open %d items?" % len(es), parent=self.root):
+            return
+        for e in es:
+            if os.path.exists(e.path):
+                self.open_path(e.path)
+            else:
+                self.flash("Not found: " + e.path)
+
+    def reveal(self, path):
+        """Open the containing folder with the item selected (like Everything)."""
+        try:
+            if IS_WIN:
+                if os.path.exists(path):
+                    subprocess.Popen('explorer /select,"%s"' % path)
+                    return
+                d = os.path.dirname(path)
+                while d and not os.path.isdir(d):
+                    nd = os.path.dirname(d)
+                    if nd == d:
+                        break
+                    d = nd
+                if d and os.path.isdir(d):
+                    os.startfile(d)
+                else:
+                    self.flash("Folder not found: " + os.path.dirname(path))
+            elif IS_MAC:
+                subprocess.Popen(["open", "-R", path])
+            else:
+                subprocess.Popen(["xdg-open", os.path.dirname(path) or "/"])
+        except Exception as ex:
+            self.flash("Cannot open location: %s" % ex)
+
+    def reveal_selected(self):
+        es = self.selected()
+        if len(es) > 10 and not messagebox.askyesno(APP, "Open %d locations?" % len(es), parent=self.root):
+            return
+        for e in es:
+            self.reveal(e.path)
+
+    def copy(self, what):
+        es = self.selected()
+        if not es:
+            return
+        if what == "path":
+            lines = [e.path for e in es]
+        elif what == "name":
+            lines = [e.name for e in es]
+        else:
+            lines = [e.parent or e.path for e in es]
+        self.root.clipboard_clear()
+        self.root.clipboard_append("\n".join(lines))
+        self.root.update()
+        self.flash("Copied %s to clipboard" % (lines[0] if len(lines) == 1 else "%d paths" % len(lines)))
+
+    def show_help(self):
+        messagebox.showinfo("Search syntax", HELP, parent=self.root)
+
+    # ------------------------------------------------------------------ exit
+    def on_close(self):
+        if not self._confirm_discard():
+            return
+        self.stopping = True
+        self.wake.set()
+        try:
+            cfg = {
+                "geometry": self.root.geometry(), "live": self.live_on,
+                "match_path": bool(self.mp_var.get()), "drop_mode": self.drop_var.get(),
+                "sort_col": self.sort_col, "sort_desc": self.sort_desc,
+                "widths": {c[0]: int(self.tree.column(c[0], "width")) for c in COLS},
+            }
+            with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+                json.dump(cfg, f)
+        except Exception:
+            pass
+        self.root.destroy()
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+            return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def main():
+    enable_dpi()
+    cfg = load_settings()
+    root, dnd = make_root()
+    app = App(root, dnd, cfg)
+    args = [a for a in sys.argv[1:] if a]
+    if args:
+        if len(args) == 1 and args[0].lower().endswith(".efu") and os.path.isfile(args[0]):
+            app.load_list(os.path.abspath(args[0]))
+        else:
+            app.add_paths([os.path.abspath(a) for a in args])
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
