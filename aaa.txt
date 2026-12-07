@@ -16,6 +16,7 @@ Optional: pip install tkinterdnd2   (drag & drop; the app offers to install it)
   dates every second or so in a background thread.
 """
 import csv
+import ctypes
 import datetime
 import fnmatch
 import importlib
@@ -239,6 +240,242 @@ def make_root():
     return tk.Tk(), None
 
 
+
+# ================================================ Windows Explorer context menu
+# Shows the real Explorer menu (Send to, Open with, Cut, Copy, Delete, Properties,
+# 7-Zip ...) through the shell's IContextMenu COM interface, using ctypes only.
+# Our own commands are placed on top of the same native menu, like Everything does.
+_API = None
+ID_SHELL_FIRST, ID_SHELL_LAST = 100, 0x7FFF     # ids below 100 belong to our own items
+
+
+def enable_dark_menus():
+    """Ask Windows 10/11 to draw native popup menus dark (best effort)."""
+    if not IS_WIN:
+        return
+    try:
+        ux = ctypes.WinDLL("uxtheme")
+        set_mode = ux[135]                       # SetPreferredAppMode
+        set_mode.argtypes, set_mode.restype = [ctypes.c_int], ctypes.c_int
+        set_mode(2)                              # ForceDark
+        ux[136]()                                # FlushMenuThemes
+    except Exception:
+        pass
+
+
+def _vcall(obj, idx, res, argtypes, *args):
+    """Call COM method number idx of the interface pointer obj."""
+    vtbl = ctypes.cast(obj, ctypes.POINTER(ctypes.c_void_p))[0]
+    fn = ctypes.cast(vtbl, ctypes.POINTER(ctypes.c_void_p))[idx]
+    return ctypes.WINFUNCTYPE(res, ctypes.c_void_p, *argtypes)(fn)(obj, *args)
+
+
+def _winapi():
+    global _API
+    if _API is not None:
+        return _API
+    C = ctypes
+    VP = C.c_void_p
+
+    class Api:
+        pass
+    a = Api()
+
+    class GUID(C.Structure):
+        _fields_ = [("Data1", C.c_uint32), ("Data2", C.c_uint16), ("Data3", C.c_uint16),
+                    ("Data4", C.c_ubyte * 8)]
+
+    class POINT(C.Structure):
+        _fields_ = [("x", C.c_int32), ("y", C.c_int32)]
+
+    class CMINVOKECOMMANDINFOEX(C.Structure):
+        _fields_ = [("cbSize", C.c_uint32), ("fMask", C.c_uint32), ("hwnd", VP),
+                    ("lpVerb", VP), ("lpParameters", VP), ("lpDirectory", VP),
+                    ("nShow", C.c_int32), ("dwHotKey", C.c_uint32), ("hIcon", VP),
+                    ("lpTitle", VP), ("lpVerbW", VP), ("lpParametersW", VP),
+                    ("lpDirectoryW", VP), ("lpTitleW", VP), ("ptInvoke", POINT)]
+
+    class WNDCLASSW(C.Structure):
+        _fields_ = [("style", C.c_uint32), ("lpfnWndProc", VP), ("cbClsExtra", C.c_int),
+                    ("cbWndExtra", C.c_int), ("hInstance", VP), ("hIcon", VP), ("hCursor", VP),
+                    ("hbrBackground", VP), ("lpszMenuName", C.c_wchar_p),
+                    ("lpszClassName", C.c_wchar_p)]
+
+    a.GUID, a.POINT, a.INVOKE, a.WNDCLASSW = GUID, POINT, CMINVOKECOMMANDINFOEX, WNDCLASSW
+    u32, s32, o32, k32 = (C.WinDLL(n) for n in ("user32", "shell32", "ole32", "kernel32"))
+
+    def fn(dll, name, res, *args):
+        f = getattr(dll, name)
+        f.restype, f.argtypes = res, list(args)
+        return f
+    a.CreatePopupMenu = fn(u32, "CreatePopupMenu", VP)
+    a.AppendMenuW = fn(u32, "AppendMenuW", C.c_int, VP, C.c_uint, C.c_size_t, C.c_wchar_p)
+    a.DestroyMenu = fn(u32, "DestroyMenu", C.c_int, VP)
+    a.TrackPopupMenuEx = fn(u32, "TrackPopupMenuEx", C.c_int, VP, C.c_uint, C.c_int, C.c_int, VP, VP)
+    a.RegisterClassW = fn(u32, "RegisterClassW", C.c_uint16, C.POINTER(WNDCLASSW))
+    a.CreateWindowExW = fn(u32, "CreateWindowExW", VP, C.c_uint32, C.c_wchar_p, C.c_wchar_p,
+                           C.c_uint32, C.c_int, C.c_int, C.c_int, C.c_int, VP, VP, VP, VP)
+    a.DestroyWindow = fn(u32, "DestroyWindow", C.c_int, VP)
+    a.DefWindowProcW = fn(u32, "DefWindowProcW", C.c_ssize_t, VP, C.c_uint, C.c_size_t, C.c_ssize_t)
+    a.SetForegroundWindow = fn(u32, "SetForegroundWindow", C.c_int, VP)
+    a.PostMessageW = fn(u32, "PostMessageW", C.c_int, VP, C.c_uint, C.c_size_t, C.c_ssize_t)
+    a.GetKeyState = fn(u32, "GetKeyState", C.c_int16, C.c_int)
+    a.GetParent = fn(u32, "GetParent", VP, VP)
+    a.GetModuleHandleW = fn(k32, "GetModuleHandleW", VP, C.c_wchar_p)
+    a.SHParseDisplayName = fn(s32, "SHParseDisplayName", C.c_int32, C.c_wchar_p, VP,
+                              C.POINTER(VP), C.c_uint32, C.POINTER(C.c_uint32))
+    a.SHBindToParent = fn(s32, "SHBindToParent", C.c_int32, VP, C.POINTER(GUID),
+                          C.POINTER(VP), C.POINTER(VP))
+    a.OleInitialize = fn(o32, "OleInitialize", C.c_int32, VP)
+    a.CoTaskMemFree = fn(o32, "CoTaskMemFree", None, VP)
+
+    def guid(text):
+        import uuid
+        u = uuid.UUID(text)
+        g = GUID()
+        g.Data1, g.Data2, g.Data3 = u.time_low, u.time_mid, u.time_hi_version
+        g.Data4 = (C.c_ubyte * 8)(*bytearray(u.bytes[8:]))
+        return g
+    a.IID_SHELLFOLDER = guid("{000214E6-0000-0000-C000-000000000046}")
+    a.IID_CM = guid("{000214E4-0000-0000-C000-000000000046}")
+    a.IID_CM2 = guid("{000214F4-0000-0000-C000-000000000046}")
+    a.IID_CM3 = guid("{BCFCE0A0-EC17-11D0-8D10-00A0C90F2719}")
+
+    a.state = {}            # holds IContextMenu2/3 while a menu is open
+
+    def proc(hwnd, msg, wp, lp):
+        """Window procedure of the hidden menu owner: lets the shell fill the
+        'Send to' / 'Open with' submenus and draw their items."""
+        try:
+            cm2, cm3 = a.state.get("cm2"), a.state.get("cm3")
+            if msg == 0x0120 and cm3:                                  # WM_MENUCHAR
+                res = C.c_ssize_t(0)
+                _vcall(cm3, 7, C.c_int32, (C.c_uint, C.c_size_t, C.c_ssize_t,
+                                           C.POINTER(C.c_ssize_t)), msg, wp, lp, C.byref(res))
+                return res.value
+            if msg in (0x0117, 0x002B, 0x002C) and (cm3 or cm2):     # INITMENUPOPUP/DRAWITEM/MEASUREITEM
+                if cm3:
+                    res = C.c_ssize_t(0)
+                    _vcall(cm3, 7, C.c_int32, (C.c_uint, C.c_size_t, C.c_ssize_t,
+                                               C.POINTER(C.c_ssize_t)), msg, wp, lp, C.byref(res))
+                else:
+                    _vcall(cm2, 6, C.c_int32, (C.c_uint, C.c_size_t, C.c_ssize_t), msg, wp, lp)
+                return 0 if msg == 0x0117 else 1
+        except Exception:
+            pass
+        return a.DefWindowProcW(hwnd, msg, wp, lp)
+    a.WNDPROC = C.WINFUNCTYPE(C.c_ssize_t, VP, C.c_uint, C.c_size_t, C.c_ssize_t)
+    a.wndproc = a.WNDPROC(proc)          # keep a reference or it gets garbage collected
+    a.hinst = a.GetModuleHandleW(None)
+    wc = WNDCLASSW()
+    wc.lpfnWndProc = C.cast(a.wndproc, VP).value
+    wc.hInstance = a.hinst
+    wc.lpszClassName = "FileListEditorMenuHost"
+    a.RegisterClassW(C.byref(wc))
+    a.ole_ready = False
+    _API = a
+    return a
+
+
+def _release(ptr):
+    if ptr:
+        try:
+            _vcall(ptr, 2, ctypes.c_uint32, ())
+        except Exception:
+            pass
+
+
+def _get_context_menu(a, host, paths, pidls, com):
+    """IContextMenu for paths (all in the same folder), or 0."""
+    C, VP = ctypes, ctypes.c_void_p
+    folder, children = 0, []
+    for path in paths:
+        pidl = VP()
+        if a.SHParseDisplayName(path, None, C.byref(pidl), 0, None) < 0 or not pidl.value:
+            continue
+        pidls.append(pidl.value)
+        f, child = VP(), VP()
+        if a.SHBindToParent(pidl.value, C.byref(a.IID_SHELLFOLDER), C.byref(f), C.byref(child)) < 0:
+            continue
+        if folder:
+            _release(f.value)            # same parent folder: one reference is enough
+        else:
+            folder = f.value
+            com.append(folder)
+        children.append(child.value)
+    if not folder or not children:
+        return 0
+    arr = (VP * len(children))(*children)
+    cm = VP()
+    hr = _vcall(folder, 10, C.c_int32,                      # IShellFolder::GetUIObjectOf
+                (VP, C.c_uint, C.POINTER(VP), C.POINTER(a.GUID), C.POINTER(C.c_uint), C.POINTER(VP)),
+                host, len(children), arr, C.byref(a.IID_CM), None, C.byref(cm))
+    if hr < 0 or not cm.value:
+        return 0
+    com.append(cm.value)
+    return cm.value
+
+
+def shell_popup(owner, x, y, paths, ours):
+    """Show our commands + the Explorer menu for paths at screen position x, y.
+    ours: list of (id, label|None, flags). Returns the id of one of OUR items
+    that was chosen (Explorer commands are executed here), or 0."""
+    a = _winapi()
+    C, VP = ctypes, ctypes.c_void_p
+    if not a.ole_ready:
+        a.OleInitialize(None)
+        a.ole_ready = True
+    host = a.CreateWindowExW(0, "FileListEditorMenuHost", "", 0x80000000, 0, 0, 0, 0,
+                             None, None, a.hinst, None)
+    hmenu = a.CreatePopupMenu()
+    pidls, com, chosen = [], [], 0
+    try:
+        for cid, label, flags in ours:
+            if label is None:
+                a.AppendMenuW(hmenu, 0x800, 0, None)               # MF_SEPARATOR
+            else:
+                a.AppendMenuW(hmenu, flags, cid, label)
+        cm = _get_context_menu(a, host, paths, pidls, com) if paths else 0
+        if cm:
+            a.AppendMenuW(hmenu, 0x800, 0, None)
+            flags = 0x100 if a.GetKeyState(0x10) & 0x8000 else 0   # Shift -> extended verbs
+            _vcall(cm, 3, C.c_int32, (VP, C.c_uint, C.c_uint, C.c_uint, C.c_uint),
+                   hmenu, len(ours) + 1, ID_SHELL_FIRST, ID_SHELL_LAST, flags)
+            for key, iid in (("cm3", a.IID_CM3), ("cm2", a.IID_CM2)):
+                q = VP()
+                if _vcall(cm, 0, C.c_int32, (C.POINTER(a.GUID), C.POINTER(VP)),
+                          C.byref(iid), C.byref(q)) >= 0 and q.value:
+                    com.append(q.value)
+                    a.state[key] = q.value
+                    if key == "cm3":
+                        break
+        a.SetForegroundWindow(host)
+        cmd = a.TrackPopupMenuEx(hmenu, 0x100 | 0x2, x, y, host, None)   # RETURNCMD | RIGHTBUTTON
+        a.PostMessageW(host, 0, 0, 0)
+        if cmd and cmd < ID_SHELL_FIRST:
+            chosen = cmd
+        elif cmd and cm:
+            ci = a.INVOKE()
+            ci.cbSize = C.sizeof(ci)
+            ci.fMask = 0x4000 | 0x20000000                         # UNICODE | PTINVOKE
+            ci.hwnd = owner
+            ci.lpVerb = ci.lpVerbW = cmd - ID_SHELL_FIRST
+            ci.nShow = 1
+            ci.ptInvoke.x, ci.ptInvoke.y = x, y
+            _vcall(cm, 4, C.c_int32, (C.POINTER(a.INVOKE),), C.byref(ci))
+    finally:
+        a.state.clear()
+        a.DestroyMenu(hmenu)
+        for ptr in com:
+            _release(ptr)
+        for ptr in pidls:
+            a.CoTaskMemFree(ptr)
+        a.DestroyWindow(host)
+        if owner:
+            a.SetForegroundWindow(owner)
+    return chosen
+
+
 # ============================================================ search / filter
 FUNCS = ("ext", "size", "dm", "path", "name", "regex", "file", "files", "folder", "folders")
 TOKEN_RE = re.compile(r'(?:[^\s"]|"[^"]*"?)+')
@@ -440,25 +677,36 @@ class Entry:
 
 # ================================================================== dialog
 class DropDialog(tk.Toplevel):
-    CHOICES = (("items", "Dragged items only"),
-               ("items_sub", "Dragged items + files from subfolders"),
-               ("sub_only", "Files from subfolders only"))
+    VALUES = ("items", "items_sub", "sub_only")
 
-    def __init__(self, parent, nfolders):
+    def __init__(self, parent, nfiles, nfolders):
         super().__init__(parent)
         self.result = None
         self.withdraw()
-        self.title("Add folder")
+        self.title("Add to list")
         self.configure(bg=BG)
         self.resizable(False, False)
         self.transient(parent)
-        ttk.Label(self, text="%d folder%s dropped. What should be added?"
-                  % (nfolders, "" if nfolders == 1 else "s"),
-                  padding=(12, 10, 12, 4)).pack(anchor="w")
-        for i, (val, text) in enumerate(self.CHOICES, 1):
+        if nfolders and not nfiles:
+            head = "%d folder%s dropped. What should be added?" % (nfolders, "" if nfolders == 1 else "s")
+            labels = ("Dragged items only", "Dragged items + files from subfolders",
+                      "Files from subfolders only")
+        elif nfiles and not nfolders:
+            head = "%d file%s dropped. What should be added?" % (nfiles, "" if nfiles == 1 else "s")
+            labels = ("Dragged files only", "Dragged files + other files in their folder and subfolders",
+                      "Other files in their folder and subfolders only")
+        else:
+            head = "%d file(s) and %d folder(s) dropped. What should be added?" % (nfiles, nfolders)
+            labels = ("Dragged items only", "Dragged items + files from subfolders / their folders",
+                      "Files from subfolders / their folders only")
+        ttk.Label(self, text=head, padding=(12, 10, 12, 4)).pack(anchor="w")
+        self.remember = tk.BooleanVar(value=False)
+        for i, (val, text) in enumerate(zip(self.VALUES, labels), 1):
             ttk.Button(self, text="%d.  %s" % (i, text), style="Dlg.TButton",
                        command=lambda v=val: self._pick(v)).pack(fill="x", padx=12, pady=2)
             self.bind(str(i), lambda e, v=val: self._pick(v))
+        ttk.Checkbutton(self, text="Remember my choice (change it later in the \u2630 menu)",
+                        variable=self.remember).pack(anchor="w", padx=12, pady=(6, 2))
         ttk.Button(self, text="Cancel", style="Dlg.TButton",
                    command=self.destroy).pack(fill="x", padx=12, pady=(2, 12))
         self.bind("<Escape>", lambda e: self.destroy())
@@ -476,10 +724,11 @@ class DropDialog(tk.Toplevel):
         self.focus_set()
 
     def _pick(self, val):
-        self.result = val
+        self.result = (val, bool(self.remember.get()))
         self.destroy()
 
     def show(self):
+        """Returns (mode, remember) or None when cancelled."""
         self.wait_window(self)
         return self.result
 
@@ -591,8 +840,9 @@ class App:
 
         self.live_var = tk.BooleanVar(value=self.live_on)
         self.mp_var = tk.BooleanVar(value=bool(self.cfg.get("match_path", False)))
-        dm = self.cfg.get("drop_mode", "ask")
+        dm = self.cfg.get("drop_mode", "items")
         self.drop_var = tk.StringVar(value=dm if dm in dict(DROP_MODES) else "ask")
+        self.shell_var = tk.BooleanVar(value=bool(self.cfg.get("shell_menu", True)))
 
         # status bar (packed first so it keeps its place at the bottom)
         bar = ttk.Frame(r, padding=(S(6), S(2)))
@@ -666,7 +916,10 @@ class App:
         sub = self._mk_menu()
         for val, label in DROP_MODES:
             sub.add_radiobutton(label=label, value=val, variable=self.drop_var)
-        m.add_cascade(label="When a Folder Is Dropped", menu=sub)
+        m.add_cascade(label="When Something Is Dropped", menu=sub)
+        if IS_WIN:
+            m.add_checkbutton(label="Windows Explorer Menu on Right-Click", variable=self.shell_var,
+                              command=self.save_settings)
         m.add_separator()
         m.add_command(label="Search Syntax Help", command=self.show_help)
         m.add_command(label="Exit", command=self.on_close)
@@ -949,21 +1202,27 @@ class App:
         paths = [p for p in paths if p]
         if not paths:
             return
-        ndirs = sum(1 for p in paths if os.path.isdir(p))
         if mode is None:
-            mode = "items"
-            if ndirs:
-                mode = self.drop_var.get()
-                if mode == "ask":
-                    mode = DropDialog(self.root, ndirs).show()
-                    if not mode:
-                        return
+            mode = self.drop_var.get()
+            if mode == "ask":
+                ndirs = sum(1 for p in paths if os.path.isdir(p))
+                res = DropDialog(self.root, len(paths) - ndirs, ndirs).show()
+                if not res:
+                    return
+                mode, remember = res
+                if remember:
+                    self.drop_var.set(mode)
+                    self.save_settings()
         self.scanning += 1
         threading.Thread(target=self._collect, args=(paths, mode), daemon=True).start()
         self._update_status()
 
     def _collect(self, paths, mode):
-        batch = []
+        """mode: items = just what was dropped; items_sub = dropped items + every file
+        below them (for a dropped file: below its folder); sub_only = same, but
+        without the dropped items themselves."""
+        batch, scanned = [], set()
+        dragged = {os.path.normcase(os.path.abspath(p)) for p in paths}
 
         def push(row):
             batch.append(row)
@@ -977,13 +1236,17 @@ class App:
                     st = os.stat(p)
                 except OSError:
                     continue
-                if not stat.S_ISDIR(st.st_mode):
-                    push(stat_row(p, st))
-                    continue
                 if mode in ("items", "items_sub"):
                     push(stat_row(p, st))
                 if mode in ("items_sub", "sub_only"):
-                    for fp, fst in walk_files(p):
+                    top = p if stat.S_ISDIR(st.st_mode) else os.path.dirname(p)
+                    key = os.path.normcase(top)
+                    if key in scanned:
+                        continue
+                    scanned.add(key)
+                    for fp, fst in walk_files(top):
+                        if mode == "sub_only" and os.path.normcase(fp) in dragged:
+                            continue
                         push(stat_row(fp, fst))
         except Exception:
             traceback.print_exc()
@@ -1259,6 +1522,8 @@ class App:
             if iid not in self.tree.selection():
                 self.tree.selection_set(iid)
             self.tree.focus(iid)
+            if IS_WIN and self.shell_var.get() and self._shell_popup(ev):
+                return
             menu = self.row_menu
         else:
             menu = self.main_menu
@@ -1266,6 +1531,31 @@ class App:
             menu.tk_popup(ev.x_root, ev.y_root)
         finally:
             menu.grab_release()
+
+    def _shell_popup(self, ev):
+        """Native Windows menu: our commands on top, Explorer's below. False = failed."""
+        es = self.selected()
+        paths = [e.path for e in es if os.path.exists(e.path)]
+        one_folder = len({os.path.normcase(os.path.dirname(p)) for p in paths}) == 1
+        ours = [(1, "Open\tEnter", 0), (2, "Open Folder Location\tCtrl+Enter", 0), (0, None, 0),
+                (3, "Copy Full Path\tCtrl+C", 0), (4, "Copy Name", 0), (5, "Copy Folder Path", 0),
+                (0, None, 0), (6, "Remove from List\tDel", 0)]
+        if len(paths) > 1 and not one_folder:
+            ours += [(0, None, 0), (0, "Explorer menu: select items from one folder", 1)]
+            paths = []
+        try:
+            owner = _winapi().GetParent(self.root.winfo_id())
+            cid = shell_popup(owner, ev.x_root, ev.y_root, paths, ours)
+        except Exception:
+            traceback.print_exc()
+            self.flash("Explorer menu failed - using the simple menu (see the menu to turn it off)")
+            return False
+        actions = {1: self.open_selected, 2: self.reveal_selected, 3: lambda: self.copy("path"),
+                   4: lambda: self.copy("name"), 5: lambda: self.copy("folder"),
+                   6: self.remove_selected}
+        if cid in actions:
+            actions[cid]()
+        return True
 
     def _popup_main(self):
         b = self.btn_menu
@@ -1345,15 +1635,12 @@ class App:
         messagebox.showinfo("Search syntax", HELP, parent=self.root)
 
     # ------------------------------------------------------------------ exit
-    def on_close(self):
-        if not self._confirm_discard():
-            return
-        self.stopping = True
-        self.wake.set()
+    def save_settings(self):
         try:
             cfg = {
                 "geometry": self.root.geometry(), "live": self.live_on,
                 "match_path": bool(self.mp_var.get()), "drop_mode": self.drop_var.get(),
+                "shell_menu": bool(self.shell_var.get()),
                 "sort_col": self.sort_col, "sort_desc": self.sort_desc,
                 "widths": {c[0]: int(self.tree.column(c[0], "width")) for c in COLS},
             }
@@ -1361,6 +1648,13 @@ class App:
                 json.dump(cfg, f)
         except Exception:
             pass
+
+    def on_close(self):
+        if not self._confirm_discard():
+            return
+        self.stopping = True
+        self.wake.set()
+        self.save_settings()
         self.root.destroy()
 
 
@@ -1375,6 +1669,7 @@ def load_settings():
 
 def main():
     enable_dpi()
+    enable_dark_menus()
     cfg = load_settings()
     root, dnd = make_root()
     app = App(root, dnd, cfg)
