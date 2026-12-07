@@ -1,10 +1,25 @@
 var actions = [
 
 
+{ name: "insDesign", run: function () {
+    var f = this.path.replace(/\.pdf$/i, "") + "_DESIGN_1.pdf";
+    try { this.insertPages({ nPage: -1, cPath: f }); }
+    catch (e) { app.alert("Cannot insert:\n" + f); }
+}},
+
+{ name: "insDesignbm", group: "designpages", run: function () {
+    var f = this.path.replace(/\.pdf$/i, "") + "_DESIGN_1.pdf", r = this.bookmarkRoot;
+    try { this.insertPages({ nPage: -1, cPath: f }); }
+    catch (e) { app.alert("Cannot insert:\n" + f); return; }
+    r.createChild("Cover", "this.pageNum = 0", 0);
+    r.createChild("Revision Table", "this.pageNum = 1", 1);
+}},
+
+
 { name: "cropPages", group: "crop", run: function () {
     // ---- file: switch by moving the comment (either path style works) ----
-    //var FILE = "/c/Users/U355691/Downloads/jo/diff/_o1.pdf";
-    var FILE = "C:\\jo\\diff\\_o1.pdf";
+    var FILE = "/c/Users/U355691/Downloads/jo/diff/_o1.pdf";
+    //var FILE = "C:\\jo\\diff\\_o1.pdf";
     var PATH = FILE.replace(/\\/g, "/").replace(/^(\w):/, "/$1");     // C:\a\b -> /C/a/b
     var PTS = { mm: 72 / 25.4, cm: 72 / 2.54, "in": 72, pt: 1 };      // unit -> points
     // ---- ask ----
@@ -153,8 +168,8 @@ var actions = [
     var f = n === "Custom..." ? app.response("Filename:", "Save As", "_n1") : n;
 
     if (f) {
-        this.saveAs("/c/jo/diff/" + f + ".pdf");
-        //this.saveAs("/c/Users/U355691/Downloads/jo/diff/" + f + ".pdf");
+        //this.saveAs("/c/jo/diff/" + f + ".pdf");
+        this.saveAs("/c/Users/U355691/Downloads/jo/diff/" + f + ".pdf");
         app.alert(f + ".pdf Saved!", 3);
     }
 }},
@@ -370,6 +385,89 @@ var actions = [
         } catch (e) {}
     }
 }},
+
+{ name: "copyStyle2", group: "style", run: function () {
+    var s = selectedAnnots[0];
+    if (!s) return app.alert("Select an annotation first.");
+    var t = (s.richContents && s.richContents[0]) || {};
+    global.copiedStyle = {
+        strokeColor: s.strokeColor,
+        fillColor: s.fillColor,
+        opacity: s.opacity,
+        width: s.width,
+        style: s.style,
+        dash: s.dash,
+        borderEffectStyle: s.borderEffectStyle,
+        borderEffectIntensity: s.borderEffectIntensity,
+        arrowBegin: s.arrowBegin,
+        arrowEnd: s.arrowEnd,
+        textFont: s.textFont,
+        alignment: s.alignment,
+        textSize: t.textSize,
+        textColor: t.textColor,
+        fontFamily: t.fontFamily,
+        fontWeight: t.fontWeight,
+        fontStyle: t.fontStyle,
+        underline: t.underline,
+        strikethrough: t.strikethrough,
+        textAlign: t.alignment
+    };
+}},
+
+{ name: "pasteStyle2", group: "style", run: function () {
+    var c = global.copiedStyle;
+    if (!c) return app.alert("Copy a style first.");
+    var list = Array.prototype.slice.call(selectedAnnots);
+    function set(p, k, v) { if (v === undefined) return; try { p[k] = v; } catch (e) {} }
+    for (var i = 0; i < list.length; i++) {
+        var p = list[i];
+        set(p, "strokeColor", c.strokeColor);
+        set(p, "fillColor", c.fillColor);
+        set(p, "opacity", c.opacity);
+        set(p, "width", c.width);
+        set(p, "style", c.style);
+        set(p, "dash", c.dash);
+        set(p, "borderEffectStyle", c.borderEffectStyle);
+        set(p, "borderEffectIntensity", c.borderEffectIntensity);
+        set(p, "arrowBegin", c.arrowBegin);
+        set(p, "arrowEnd", c.arrowEnd);
+        set(p, "textFont", c.textFont);
+        set(p, "alignment", c.alignment);
+        if (p.richContents && p.richContents.length) try {
+            p.richContents = p.richContents.map(function (r) {
+                set(r, "textSize", c.textSize);
+                set(r, "textColor", c.textColor);
+                set(r, "fontFamily", c.fontFamily);
+                set(r, "fontWeight", c.fontWeight);
+                set(r, "fontStyle", c.fontStyle);
+                set(r, "underline", c.underline);
+                set(r, "strikethrough", c.strikethrough);
+                set(r, "alignment", c.textAlign);
+                return r;
+            });
+        } catch (e) {}
+    }
+}},
+
+{ name: "copyLocation", group: "style", run: function () {
+    var s = selectedAnnots[0];
+    if (!s) return app.alert("Select an annotation first.");
+    global.copiedLocation = {
+        rect: (new Matrix2D).fromRotated(this, s.page).invert().transform(s.rect)
+    };
+}},
+
+{ name: "pasteLocation", group: "style", run: function () {
+    var c = global.copiedLocation;
+    if (!c) return app.alert("Copy a location first.");
+    var list = Array.prototype.slice.call(selectedAnnots);
+    function set(p, k, v) { try { p[k] = v; } catch (e) {} }
+    for (var i = 0; i < list.length; i++) {
+        var p = list[i];
+        set(p, "rect", (new Matrix2D).fromRotated(this, p.page).transform(c.rect));
+    }
+}},
+
 
 { name: "-" },
 
@@ -629,19 +727,13 @@ var actions = [
 
 
 
-
-
-
-
-
-
-
-
-
 { name: "destroyMagenta", group: "destroy", run: function () {
-    for (var i = 0; i < selectedAnnots.length; i++) {
-        var p = selectedAnnots[i];
-        if (p.author == "U355691" &&
+    this.syncAnnotScan();
+    var a = this.getAnnots() || [];
+    for (var i = 0; i < a.length; i++) {
+        var p = a[i];
+        if (p.type == "Square" &&
+            p.author == "U355691" &&
             p.subject == "magenta" &&
             color.equal(p.strokeColor, ["RGB", 1, 0, 1]) &&
             color.equal(p.fillColor, ["RGB", 1, 0, 1]) &&
@@ -651,8 +743,6 @@ var actions = [
             p.destroy();
     }
 }},
-
-
 
 
 { name: "destroybySubject", group: "destroy", run: function () {
@@ -796,6 +886,28 @@ var actions = [
         c.splice(k, 0, c.splice(j, 1)[0]);
     }
 }},
+
+
+{ name: "insPages", group: "pages", run: function () {
+    var s = app.response("Blank pages to insert (2,B3 = 2 before 3, 2,A3 = 2 after 3):");
+    if (!s) return;
+    var t = s.split(","), x = t[1] || "", n = +t[0], T = +x.slice(1), b;
+    if (!n || T < 1 || T > this.numPages) return;
+    b = this.getPageBox("Crop", T - 1);
+    for (var i = 0; i < n; i++)
+        this.newPage(T - 2 + /^a/i.test(x), b[2] - b[0], b[1] - b[3]);
+}},
+
+{ name: "insPages2", group: "pages", run: function () {
+    var s = app.response("Blank pages to insert (2,B3 = 2 before 3, 2,A3 = 2 after 3):");
+    if (!s) return;
+    var t = s.split(","), x = t.pop(), n = +t[0] || 1, T = +x.slice(1), i = T - 2 + /^a/i.test(x), b;
+    if (!(T > 0 && T <= this.numPages)) return;
+    b = this.getPageBox("Crop", Math.max(i, 0));
+    while (n--) this.newPage(i, b[2] - b[0], b[1] - b[3]);
+}},
+
+
 
 
 { name: "clrAnnots", run: function () {
