@@ -4,19 +4,23 @@
 File List Editor - an "Everything" (voidtools) style file list editor in Python.
 
 Run:      python filelist_editor.py            (or pythonw to hide the console)
-          python filelist_editor.py list.efu   (open a saved list)
+          python filelist_editor.py list.efu   (open a saved list in a tab)
 Needs:    Python 3.8+ with tkinter.
 Optional: pip install tkinterdnd2   (drag & drop; the app offers to install it)
 
+* Tabs: every tab is a file list. Unsaved tabs survive closing the app (like
+  Notepad++): they are restored on the next start and can be saved later.
 * Lists are saved in Everything's own .efu format, so Everything can open them
   and you can open Everything's .efu lists here. A plain .txt path list works too.
-* No file locks: the app only calls os.stat() on files and never keeps a file or
-  folder handle open (no directory watchers either), so you can rename, move or
-  delete files while they are in the list. "Live" mode simply re-checks sizes and
-  dates every second or so in a background thread.
+* Everything this program generates (settings, session, tab backups) lives in the
+  folder "filelist_editor_data" next to this .py file. Delete it to reset.
+* No file locks: the app only calls os.stat() on files (and reads them while you
+  ask for checksums); it never keeps a file or folder handle open, so you can
+  rename, move or delete files while they are in a list.
 """
 import csv
 import ctypes
+import hashlib
 import datetime
 import fnmatch
 import importlib
@@ -32,6 +36,7 @@ import sys
 import threading
 import time
 import traceback
+import zlib
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
@@ -39,7 +44,11 @@ from tkinter import filedialog, messagebox, ttk
 APP = "File List Editor"
 IS_WIN = sys.platform.startswith("win")
 IS_MAC = sys.platform == "darwin"
-SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".filelist_editor.json")
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+# everything we generate goes in a folder next to this script (home folder if read-only)
+DATA_DIR = os.path.join(APP_DIR if os.access(APP_DIR, os.W_OK) else os.path.expanduser("~"),
+                        "filelist_editor_data")
+SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 LIVE_INTERVAL = 1.5            # seconds between live checks (auto-slows on huge lists)
 EPOCH_DIFF = 11644473600       # seconds between 1601-01-01 and 1970-01-01 (FILETIME)
 EFU_HEADER = "Filename,Size,Date Modified,Date Created,Attributes"
@@ -153,6 +162,50 @@ def walk_files(top):
                         continue
         except OSError:
             continue
+
+
+def write_list_file(path, entries):
+    """Write entries as .efu (Everything file list) or .txt (one path per line)."""
+    tmp = path + ".tmp"
+    try:
+        if path.lower().endswith(".txt"):
+            with open(tmp, "w", encoding="utf-8", newline="") as f:
+                f.write("".join(e.path + "\r\n" for e in entries))
+        else:
+            with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
+                f.write(EFU_HEADER + "\r\n")
+                for e in entries:
+                    f.write('"%s",%s,%s,%s,%s\r\n' % (
+                        e.path.replace('"', '""'), "" if e.size is None else e.size,
+                        ts_to_ft(e.mtime), ts_to_ft(e.ctime), e.attrs or (16 if e.is_dir else 32)))
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+HASHES = (("CRC-32", "crc32"), ("MD5", "md5"), ("SHA-1", "sha1"), ("SHA-256", "sha256"),
+          ("SHA-384", "sha384"), ("SHA-512", "sha512"), ("SHA3-256", "sha3_256"),
+          ("BLAKE2b", "blake2b"))
+HASH_ID = 20            # native-menu ids HASH_ID.. = the algorithms, HASH_ID+len(HASHES) = "*"
+
+
+class _Crc32:
+    def __init__(self):
+        self.v = 0
+
+    def update(self, data):
+        self.v = zlib.crc32(data, self.v)
+
+    def hexdigest(self):
+        return "%08x" % (self.v & 0xFFFFFFFF)
+
+
+def new_hasher(key):
+    return _Crc32() if key == "crc32" else hashlib.new(key)
 
 
 def parse_efu(text):
@@ -418,7 +471,7 @@ def _get_context_menu(a, host, paths, pidls, com):
 
 def shell_popup(owner, x, y, paths, ours):
     """Show our commands + the Explorer menu for paths at screen position x, y.
-    ours: list of (id, label|None, flags). Returns the id of one of OUR items
+    ours: list of (id, label|None, flags[, [(id, label), ...] submenu]). Returns the id of one of OUR items
     that was chosen (Explorer commands are executed here), or 0."""
     a = _winapi()
     C, VP = ctypes, ctypes.c_void_p
@@ -430,9 +483,16 @@ def shell_popup(owner, x, y, paths, ours):
     hmenu = a.CreatePopupMenu()
     pidls, com, chosen = [], [], 0
     try:
-        for cid, label, flags in ours:
+        for item in ours:
+            cid, label, flags = item[:3]
+            kids = item[3] if len(item) > 3 else None
             if label is None:
                 a.AppendMenuW(hmenu, 0x800, 0, None)               # MF_SEPARATOR
+            elif kids:
+                sub = a.CreatePopupMenu()                          # destroyed with hmenu
+                for kid, klabel in kids:
+                    a.AppendMenuW(sub, 0, kid, klabel)
+                a.AppendMenuW(hmenu, 0x10, sub, label)             # MF_POPUP
             else:
                 a.AppendMenuW(hmenu, flags, cid, label)
         cm = _get_context_menu(a, host, paths, pidls, com) if paths else 0
@@ -733,30 +793,289 @@ class DropDialog(tk.Toplevel):
         return self.result
 
 
+# ====================================================================== tabs
+TAB_ACTIVE, DIRTY = "#34373c", "#e0a050"
+
+
+class Doc:
+    """One tab = one file list."""
+
+    def __init__(self, doc_id, title):
+        self.id, self.title = doc_id, title
+        self.entries, self.by_uid, self.index = [], {}, set()
+        self.file_path, self.dirty = None, False
+        self.query = ""                       # search text remembered per tab
+        self.scanning, self.added_total = 0, 0
+        self.clean_after_scan = False
+        self.rev, self.backup_rev = 0, -1     # rev changes whenever the list changes
+        self.closed = False
+
+    @property
+    def name(self):
+        return os.path.basename(self.file_path) if self.file_path else self.title
+
+
+class TabBar(tk.Canvas):
+    """Notepad++ style tab strip: a close button on every tab, + for a new one."""
+
+    def __init__(self, parent, app):
+        S = app.S
+        super().__init__(parent, height=S(26), bg=BG, highlightthickness=0, bd=0)
+        self.app, self.off, self.hover = app, 0, None
+        self.hits, self.plus_box = [], (0, 0)
+        self.xfont = tkfont.Font(family=app.font.actual("family"), size=12)
+        for seq, fn in (("<Configure>", lambda e: self.redraw()), ("<Button-1>", self._click),
+                        ("<Button-2>", self._middle), ("<Button-3>", self._right),
+                        ("<Double-1>", self._double), ("<Motion>", self._motion),
+                        ("<Leave>", lambda e: self._set_hover(None)),
+                        ("<MouseWheel>", lambda e: self._scroll(-1 if e.delta > 0 else 1)),
+                        ("<Button-4>", lambda e: self._scroll(-1)),
+                        ("<Button-5>", lambda e: self._scroll(1))):
+            self.bind(seq, fn)
+
+    def _geom(self):
+        S, n = self.app.S, len(self.app.docs)
+        avail = max(S(80), self.winfo_width() - S(30))
+        tw = max(S(80), min(S(170), avail // max(1, n)))
+        total = tw * n
+        self.off = max(0, min(self.off, max(0, total - avail)))
+        return tw, avail, total
+
+    def redraw(self):
+        a, S = self.app, self.app.S
+        self.delete("all")
+        h = S(26)
+        tw, avail, total = self._geom()
+        self.hits = []
+        cy = (S(5) + h) // 2
+        for i, d in enumerate(a.docs):
+            x0 = i * tw - self.off
+            x1 = x0 + tw - S(2)
+            if x1 < 0 or x0 > avail:
+                continue
+            act = d is a.doc
+            self.create_rectangle(x0, S(3), x1, h, fill=TAB_ACTIVE if act else PANEL, outline="")
+            if act:
+                self.create_rectangle(x0, S(3), x1, S(5), fill=ACCENT, outline="")
+            tx = x0 + S(10)
+            if d.dirty:
+                self.create_oval(tx, cy - S(3), tx + S(7), cy + S(4), fill=DIRTY, outline="")
+                tx += S(12)
+            label = a.elide_right(d.name, x1 - S(26) - tx)
+            self.create_text(tx, cy, text=label, anchor="w", font=a.font,
+                             fill=FG if act else MUTED)
+            if self.hover == (d, True):
+                self.create_rectangle(x1 - S(22), cy - S(9), x1 - S(4), cy + S(9), fill=HOVER, outline="")
+            self.create_text(x1 - S(13), cy - S(1), text="\u00d7", font=self.xfont,
+                             fill=FG if act or self.hover == (d, True) else MUTED)
+            self.hits.append((x0, x1, d))
+        px = min(total - self.off, avail) + S(4)
+        self.plus_box = (px, px + S(24))
+        self.create_text(px + S(12), cy, text="+", font=self.xfont, fill=MUTED)
+
+    def see(self, doc):
+        if doc not in self.app.docs:
+            return
+        tw, avail, _ = self._geom()
+        x0 = self.app.docs.index(doc) * tw
+        if x0 - self.off < 0:
+            self.off = x0
+        elif x0 + tw - self.off > avail:
+            self.off = x0 + tw - avail
+        self.redraw()
+
+    def _hit(self, x):
+        for x0, x1, d in self.hits:
+            if x0 <= x <= x1:
+                return d, x >= x1 - self.app.S(22)
+        return None
+
+    def _set_hover(self, h):
+        if h != self.hover:
+            self.hover = h
+            self.redraw()
+
+    def _motion(self, e):
+        self._set_hover(self._hit(e.x))
+
+    def _scroll(self, direction):
+        self.off = max(0, self.off + direction * self.app.S(60))
+        self.redraw()
+
+    def _click(self, e):
+        hit = self._hit(e.x)
+        if hit:
+            self.hover = None
+            if hit[1]:
+                self.app.close_doc(hit[0])
+            else:
+                self.app.switch_to(hit[0])
+        elif self.plus_box[0] <= e.x <= self.plus_box[1]:
+            self.app.new_tab()
+
+    def _middle(self, e):
+        hit = self._hit(e.x)
+        if hit:
+            self.hover = None
+            self.app.close_doc(hit[0])
+
+    def _right(self, e):
+        hit = self._hit(e.x)
+        if hit:
+            self.app.show_tab_menu(hit[0], e)
+
+    def _double(self, e):
+        if not self._hit(e.x) and not self.plus_box[0] <= e.x <= self.plus_box[1]:
+            self.app.new_tab()
+
+
+# ================================================================ checksums
+class HashDialog(tk.Toplevel):
+    """Like 7-Zip's "CRC SHA" result window: hashes the files in a worker thread."""
+
+    def __init__(self, app, entries, algos):
+        super().__init__(app.root)
+        S = app.S
+        self.algos = algos
+        self.alive = True
+        self._cur = ""
+        self.cancel = threading.Event()
+        self.q = queue.Queue()
+        self.withdraw()
+        self.title("Checksum")
+        self.configure(bg=BG)
+        self.geometry("%dx%d+%d+%d" % (S(660), S(320), app.root.winfo_rootx() + S(40),
+                                       app.root.winfo_rooty() + S(60)))
+        self.minsize(S(360), S(180))
+        bottom = ttk.Frame(self, padding=(S(6), S(4)))
+        bottom.pack(side="bottom", fill="x")
+        self.status = ttk.Label(bottom, text="Starting\u2026", width=1, foreground=MUTED)
+        self.status.pack(side="left", fill="x", expand=True)
+        ttk.Button(bottom, text="Close", command=self.close).pack(side="right")
+        ttk.Button(bottom, text="Copy", command=self.copy_all).pack(side="right", padx=(0, S(4)))
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True)
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
+        self.fixed = tkfont.nametofont("TkFixedFont").copy()
+        self.fixed.configure(size=9)
+        self.txt = tk.Text(body, wrap="none", bg=FIELD, fg=FG, insertbackground=FG,
+                           selectbackground=SEL, selectforeground="#ffffff", relief="flat", bd=0,
+                           highlightthickness=0, font=self.fixed, padx=S(6), pady=S(4),
+                           state="disabled")
+        vsb = ttk.Scrollbar(body, orient="vertical", command=self.txt.yview)
+        hsb = ttk.Scrollbar(body, orient="horizontal", command=self.txt.xview)
+        self.txt.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        self.txt.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
+        hsb.grid(row=1, column=0, sticky="ew")
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.bind("<Escape>", lambda e: self.close())
+        dark_titlebar(self)
+        self.deiconify()
+        threading.Thread(target=self._work, args=([(e.path, e.name) for e in entries],),
+                         daemon=True).start()
+        self.after(60, self._poll)
+
+    def close(self):
+        self.alive = False
+        self.cancel.set()
+        self.destroy()
+
+    def copy_all(self):
+        self.clipboard_clear()
+        self.clipboard_append(self.txt.get("1.0", "end-1c"))
+
+    def _append(self, text):
+        self.txt.configure(state="normal")
+        self.txt.insert("end", text)
+        self.txt.configure(state="disabled")
+
+    def _work(self, items):
+        for idx, (path, name) in enumerate(items):
+            if self.cancel.is_set():
+                break
+            self.q.put(("start", idx + 1, len(items), name))
+            try:
+                hs = [(label, new_hasher(key)) for label, key in self.algos]
+                with open(path, "rb") as f:
+                    size = os.fstat(f.fileno()).st_size
+                    done, last = 0, 0.0
+                    while not self.cancel.is_set():
+                        block = f.read(1 << 20)
+                        if not block:
+                            break
+                        for _, h in hs:
+                            h.update(block)
+                        done += len(block)
+                        now = time.time()
+                        if now - last > 0.15:
+                            last = now
+                            self.q.put(("prog", done, size))
+                if self.cancel.is_set():
+                    break
+                self.q.put(("file", path, size, [(lb, h.hexdigest().upper()) for lb, h in hs]))
+            except OSError as ex:
+                self.q.put(("err", path, str(ex)))
+        self.q.put(("end", None))
+
+    def _poll(self):
+        if not self.alive:
+            return
+        try:
+            while True:
+                m = self.q.get_nowait()
+                if m[0] == "start":
+                    self._cur = "Hashing %d/%d: %s" % (m[1], m[2], m[3])
+                    self.status.configure(text=self._cur)
+                elif m[0] == "prog":
+                    pct = int(100.0 * m[1] / m[2]) if m[2] else 100
+                    self.status.configure(text="%s  (%d%%)" % (self._cur, pct))
+                elif m[0] == "file":
+                    out = ["%s\n  Size: %s bytes" % (m[1], format(m[2], ","))]
+                    out += ["  %-9s %s" % (lb, hx) for lb, hx in m[3]]
+                    self._append("\n".join(out) + "\n\n")
+                elif m[0] == "err":
+                    self._append("%s\n  Error: %s\n\n" % (m[1], m[2]))
+                elif m[0] == "end":
+                    self.status.configure(text="Cancelled" if self.cancel.is_set() else "Done")
+        except queue.Empty:
+            pass
+        self.after(80, self._poll)
+
+
 # ==================================================================== app
 class App:
+    # the "current list" always means the list of the active tab
+    entries = property(lambda s: s.doc.entries, lambda s, v: setattr(s.doc, "entries", v))
+    by_uid = property(lambda s: s.doc.by_uid)
+    index = property(lambda s: s.doc.index, lambda s, v: setattr(s.doc, "index", v))
+    file_path = property(lambda s: s.doc.file_path, lambda s, v: setattr(s.doc, "file_path", v))
+    dirty = property(lambda s: s.doc.dirty)
+
     def __init__(self, root, dnd, cfg):
         self.root, self.dnd, self.cfg = root, dnd, cfg
         self.scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
         self.font = tkfont.nametofont("TkDefaultFont")
         self.font.configure(size=9)
 
-        # model / view state
-        self.entries, self.by_uid, self.index, self.view = [], {}, set(), []
+        # tabs / view state
+        self.next_id = int(cfg.get("next_id", 1))
+        self.untitled_seq = int(cfg.get("untitled_seq", 0))
+        self.docs = []
+        self.doc = Doc(0, "")                # throwaway until the session is restored
         self.uid_seq = 0
+        self.view = []
         self.pred, self.last_q = None, ""
         self.sort_col = cfg.get("sort_col", "name") if cfg.get("sort_col") in ("name", "path", "size", "dm") else "name"
         self.sort_desc = bool(cfg.get("sort_desc", False))
-        self.file_path, self.dirty = None, False
 
         # background work
         self.q = queue.Queue()
-        self.scanning = 0
-        self._added_total = 0
-        self._clean_after_scan = False
         self._resort_pending = False
         self._last_rebuild = 0.0
-        self.live_on = bool(cfg.get("live", True))
+        self._quiet_refresh = False
+        self.live_on = bool(cfg.get("live", False))          # off by default
         self.stopping = False
         self.wake = threading.Event()
 
@@ -765,6 +1084,7 @@ class App:
         self._ph = False
         self._qjob = self._rjob = self._flash_job = None
         self._flash_text = None
+        self._ctx_doc = None
 
         self._style()
         self._build()
@@ -781,10 +1101,12 @@ class App:
         root.update_idletasks()
         dark_titlebar(root)
         self._pw = int(self.tree.column("path", "width"))
-        self._update_title()
-        self._update_status()
+        self._restore_session()
+        self.switch_to(self.doc, force=True)
+        self._apply_topmost()
         threading.Thread(target=self._watch, daemon=True).start()
         self._pump()
+        root.after(20000, self._autosave)
 
     def S(self, n):
         return int(round(n * self.scale))
@@ -834,15 +1156,17 @@ class App:
         r.title(APP)
         geo = self.cfg.get("geometry", "")
         if not re.fullmatch(r"\d+x\d+([+-]-?\d+){0,2}", geo or ""):
-            geo = "%dx%d" % (S(660), S(380))
+            geo = "%dx%d" % (S(680), S(430))
         r.geometry(geo)
-        r.minsize(S(400), S(200))
+        r.minsize(S(420), S(240))
 
         self.live_var = tk.BooleanVar(value=self.live_on)
         self.mp_var = tk.BooleanVar(value=bool(self.cfg.get("match_path", False)))
         dm = self.cfg.get("drop_mode", "items")
-        self.drop_var = tk.StringVar(value=dm if dm in dict(DROP_MODES) else "ask")
+        self.drop_var = tk.StringVar(value=dm if dm in dict(DROP_MODES) else "items")
         self.shell_var = tk.BooleanVar(value=bool(self.cfg.get("shell_menu", True)))
+        ot = self.cfg.get("on_top", "never")
+        self.top_var = tk.StringVar(value=ot if ot in ("never", "always", "search") else "never")
 
         # status bar (packed first so it keeps its place at the bottom)
         bar = ttk.Frame(r, padding=(S(6), S(2)))
@@ -852,7 +1176,12 @@ class App:
         self.lbl_path = ttk.Label(bar, text="", width=1, anchor="e", foreground=MUTED)
         self.lbl_path.pack(side="left", fill="x", expand=True, padx=(S(10), 0))
 
-        # top bar: search box + buttons
+        self.menubar = tk.Frame(r, bg=BG)
+        self.menubar.pack(side="top", fill="x", padx=(S(2), 0))
+        self.tabbar = TabBar(r, self)
+        self.tabbar.pack(side="top", fill="x")
+
+        # search row
         top = ttk.Frame(r, padding=(S(4), S(4), S(4), S(3)))
         top.pack(side="top", fill="x")
         self.q_var = tk.StringVar()
@@ -862,8 +1191,6 @@ class App:
         ttk.Checkbutton(top, text="Live", variable=self.live_var,
                         command=self._toggle_live).pack(side="left", padx=(S(6), S(2)))
         ttk.Button(top, text="Save", command=self.save).pack(side="left", padx=(S(2), 0))
-        self.btn_menu = ttk.Button(top, text="\u2630", width=3, command=self._popup_main)
-        self.btn_menu.pack(side="left", padx=(S(4), 0))
 
         # list
         mid = ttk.Frame(r)
@@ -894,36 +1221,96 @@ class App:
         t.tag_configure("folder", foreground=FOLDER_FG)
         t.tag_configure("missing", foreground=MISSING_FG)
 
-    def _mk_menu(self):
-        return tk.Menu(self.root, tearoff=0, bg=PANEL, fg=FG, activebackground=SEL,
+    def _mk_menu(self, master=None):
+        return tk.Menu(master or self.root, tearoff=0, bg=PANEL, fg=FG, activebackground=SEL,
                        activeforeground="#ffffff", disabledforeground=MUTED, bd=0,
                        relief="flat", selectcolor=FG)
 
+    def _hash_menu(self, master):
+        hm = self._mk_menu(master)
+        for label, key in HASHES:
+            hm.add_command(label=label, command=lambda k=key: self.hash_selected([k]))
+        hm.add_separator()
+        hm.add_command(label="*", command=lambda: self.hash_selected("*"))
+        return hm
+
     def _menus(self):
-        m = self.main_menu = self._mk_menu()
+        def top_menu(label):
+            mb = tk.Menubutton(self.menubar, text=label, bg=BG, fg=FG, activebackground=HOVER,
+                               activeforeground=FG, bd=0, relief="flat", highlightthickness=0,
+                               padx=self.S(9), pady=self.S(3), font=self.font, takefocus=0)
+            mb.pack(side="left")
+            menu = self._mk_menu(mb)
+            mb.configure(menu=menu)
+            return menu
+
+        m = self.file_menu = top_menu("File")
+        m.add_command(label="New Tab", accelerator="Ctrl+T", command=self.new_tab)
+        m.add_command(label="Open File List\u2026", accelerator="Ctrl+O", command=self.open_list)
+        m.add_command(label="Save", accelerator="Ctrl+S", command=self.save)
+        m.add_command(label="Save As\u2026", accelerator="Ctrl+Shift+S", command=self.save_as)
+        m.add_command(label="Save Shown Results As\u2026", command=lambda: self.save_as(shown=True))
+        m.add_command(label="Save All", command=self.save_all)
+        m.add_separator()
         m.add_command(label="Add Files\u2026", command=self.add_files_dialog)
         m.add_command(label="Add Folder\u2026", command=self.add_folder_dialog)
         m.add_separator()
-        m.add_command(label="Open File List\u2026", accelerator="Ctrl+O", command=self.open_list)
-        m.add_command(label="Save File List", accelerator="Ctrl+S", command=self.save)
-        m.add_command(label="Save File List As\u2026", accelerator="Ctrl+Shift+S", command=self.save_as)
-        m.add_command(label="Save Shown Results As\u2026", command=lambda: self.save_as(shown=True))
-        m.add_command(label="Clear List", command=self.clear_list)
+        m.add_command(label="Close Tab", accelerator="Ctrl+W", command=lambda: self.close_doc(self.doc))
+        m.add_command(label="Close All Tabs", command=self.close_all)
         m.add_separator()
+        m.add_command(label="Exit", command=self.on_close)
+
+        m = top_menu("Edit")
+        m.add_command(label="Open", accelerator="Enter", command=self.open_selected)
+        m.add_command(label="Open Folder Location", accelerator="Ctrl+Enter", command=self.reveal_selected)
+        m.add_separator()
+        m.add_command(label="Copy Full Path", accelerator="Ctrl+C", command=lambda: self.copy("path"))
+        m.add_command(label="Copy Name", command=lambda: self.copy("name"))
+        m.add_command(label="Copy Folder Path", command=lambda: self.copy("folder"))
+        m.add_cascade(label="CRC SHA", menu=self._hash_menu(m))
+        m.add_separator()
+        m.add_command(label="Select All", accelerator="Ctrl+A", command=self.select_all)
+        m.add_command(label="Remove from List", accelerator="Del", command=self.remove_selected)
+        m.add_command(label="Clear List", command=self.clear_list)
+
+        m = top_menu("View")
+        m.add_command(label="Refresh", accelerator="F5", command=self.refresh)
         m.add_checkbutton(label="Live Update", variable=self.live_var, command=self._toggle_live)
+        m.add_separator()
+        sub = self._mk_menu(m)
+        for val, label in (("never", "Never"), ("always", "Always"), ("search", "While Searching")):
+            sub.add_radiobutton(label=label, value=val, variable=self.top_var,
+                                command=self._topmost_changed)
+        m.add_cascade(label="Always on Top", menu=sub)
+        m.add_separator()
+        m.add_command(label="Next Tab", accelerator="Ctrl+Tab", command=lambda: self.cycle_tab(1))
+        m.add_command(label="Previous Tab", accelerator="Ctrl+Shift+Tab", command=lambda: self.cycle_tab(-1))
+
+        m = top_menu("Search")
         m.add_checkbutton(label="Match Path", variable=self.mp_var,
                           command=lambda: self._apply_filter(force=True))
-        sub = self._mk_menu()
+        m.add_command(label="Focus Search Box", accelerator="Ctrl+F", command=self._focus_search)
+        m.add_command(label="Clear Search", accelerator="Esc", command=lambda: self._set_query_box(""))
+        m.add_separator()
+        m.add_command(label="Search Syntax Help", command=self.show_help)
+
+        m = top_menu("Tools")
+        sub = self._mk_menu(m)
         for val, label in DROP_MODES:
-            sub.add_radiobutton(label=label, value=val, variable=self.drop_var)
+            sub.add_radiobutton(label=label, value=val, variable=self.drop_var,
+                                command=self.save_settings)
         m.add_cascade(label="When Something Is Dropped", menu=sub)
         if IS_WIN:
             m.add_checkbutton(label="Windows Explorer Menu on Right-Click", variable=self.shell_var,
                               command=self.save_settings)
         m.add_separator()
-        m.add_command(label="Search Syntax Help", command=self.show_help)
-        m.add_command(label="Exit", command=self.on_close)
+        m.add_command(label="Open Data Folder", command=self.open_data_folder)
 
+        m = top_menu("Help")
+        m.add_command(label="Search Syntax Help", command=self.show_help)
+        m.add_command(label="About", command=self.show_about)
+
+        # right-click menu for rows (used when the Explorer menu is off / not on Windows)
         c = self.row_menu = self._mk_menu()
         c.add_command(label="Open", accelerator="Enter", command=self.open_selected)
         c.add_command(label="Open Folder Location", accelerator="Ctrl+Enter",
@@ -932,9 +1319,22 @@ class App:
         c.add_command(label="Copy Full Path", accelerator="Ctrl+C", command=lambda: self.copy("path"))
         c.add_command(label="Copy Name", command=lambda: self.copy("name"))
         c.add_command(label="Copy Folder Path", command=lambda: self.copy("folder"))
+        c.add_cascade(label="CRC SHA", menu=self._hash_menu(c))
         c.add_separator()
         c.add_command(label="Select All", accelerator="Ctrl+A", command=self.select_all)
         c.add_command(label="Remove from List", accelerator="Del", command=self.remove_selected)
+
+        # right-click menu for tabs
+        t = self.tab_menu = self._mk_menu()
+        t.add_command(label="Save", command=lambda: self.save(self._ctx_doc))
+        t.add_command(label="Save As\u2026", command=lambda: self.save_as(doc=self._ctx_doc))
+        t.add_separator()
+        t.add_command(label="Close", command=lambda: self.close_doc(self._ctx_doc))
+        t.add_command(label="Close Others", command=lambda: self.close_others(self._ctx_doc))
+        t.add_command(label="Close All", command=self.close_all)
+        t.add_separator()
+        t.add_command(label="Copy File Path", command=lambda: self._copy_text(self._ctx_doc.file_path))
+        t.add_command(label="Open Containing Folder", command=lambda: self.reveal(self._ctx_doc.file_path))
 
     def _bind(self):
         r, t, e = self.root, self.tree, self.entry
@@ -951,14 +1351,24 @@ class App:
         t.bind("<ButtonRelease-1>", lambda ev: self._reelide())
         t.bind("<B1-Motion>", self._drag_resize)
         t.bind("<Configure>", self._on_tree_cfg)
-        r.bind("<Control-f>", lambda ev: (self.entry.focus_set(), self.entry.select_range(0, "end"), "break")[2])
+        r.bind("<Control-f>", lambda ev: (self._focus_search(), "break")[1])
         r.bind("<F5>", lambda ev: self.refresh())
         r.bind("<Control-s>", lambda ev: self.save())
         r.bind("<Control-Shift-S>", lambda ev: self.save_as())
         r.bind("<Control-o>", lambda ev: self.open_list())
+        r.bind("<Control-t>", lambda ev: self.new_tab())
+        r.bind("<Control-n>", lambda ev: self.new_tab())
+        r.bind("<Control-w>", lambda ev: self.close_doc(self.doc))
+        r.bind("<Control-Tab>", lambda ev: (self.cycle_tab(1), "break")[1])
+        for seq in ("<Control-Shift-Tab>", "<Control-ISO_Left_Tab>"):
+            try:
+                r.bind(seq, lambda ev: (self.cycle_tab(-1), "break")[1])
+            except tk.TclError:
+                pass
         e.bind("<FocusIn>", self._ph_hide)
         e.bind("<FocusOut>", self._ph_show)
-        e.bind("<Escape>", lambda ev: self.q_var.set(""))
+        e.bind("<Escape>", lambda ev: self._set_query_box(""))
+        e.bind("<Control-t>", lambda ev: (self.new_tab(), "break")[1])
         e.bind("<Down>", lambda ev: self._focus_tree())
         e.bind("<Return>", lambda ev: self._focus_tree())
         e.bind("<Control-a>", lambda ev: (e.select_range(0, "end"), e.icursor("end"), "break")[2])
@@ -973,6 +1383,10 @@ class App:
         for c in w.winfo_children():
             self._register_drop(c)
 
+    def _focus_search(self):
+        self.entry.focus_set()
+        self.entry.select_range(0, "end")
+
     # ------------------------------------------------------ search placeholder
     def _ph_show(self, *_):
         if not self.q_var.get():
@@ -985,6 +1399,19 @@ class App:
             self._ph = False
             self.q_var.set("")
             self.entry.configure(foreground=FG)
+
+    def _set_query_box(self, text):
+        """Show a tab's remembered search text without triggering a new search."""
+        self._ph = False
+        self.entry.configure(foreground=FG)
+        self.q_var.set(text)
+        if not text:
+            try:
+                focused = self.root.focus_get() is self.entry
+            except KeyError:
+                focused = False
+            if not focused:
+                self._ph_show()
 
     def _focus_tree(self):
         kids = self.tree.get_children()
@@ -1010,6 +1437,20 @@ class App:
         while k < n - 1 and f.measure(ell + text[-(k + 1):]) <= avail:
             k += 1
         return ell + text[-k:] if k else ell
+
+    def elide_right(self, text, avail):
+        f = self.font
+        if f.measure(text) <= avail:
+            return text
+        ell = "\u2026"
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if f.measure(text[:mid] + ell) <= avail:
+                lo = mid
+            else:
+                hi = mid - 1
+        return text[:lo] + ell
 
     def elided(self, parent):
         s = self._ecache.get(parent)
@@ -1131,17 +1572,33 @@ class App:
             return
         self.last_q = text
         self.pred = compile_filter(text, self.mp_var.get())
+        self._apply_topmost()
         self.rebuild(reset_scroll=True)
+
+    def _apply_topmost(self):
+        mode = self.top_var.get()
+        on = mode == "always" or (mode == "search" and bool(self.last_q.strip()))
+        try:
+            self.root.attributes("-topmost", on)
+        except tk.TclError:
+            pass
+
+    def _topmost_changed(self):
+        self._apply_topmost()
+        self.save_settings()
 
     # --------------------------------------------------------------- status
     def _update_title(self):
-        name = os.path.basename(self.file_path) if self.file_path else "Untitled"
-        self.root.title("%s%s - %s" % ("*" if self.dirty else "", name, APP))
+        d = self.doc
+        self.root.title("%s%s - %s" % ("*" if d.dirty else "", d.name, APP))
 
-    def set_dirty(self, flag=True):
-        if self.dirty != flag:
-            self.dirty = flag
-            self._update_title()
+    def set_dirty(self, flag=True, doc=None):
+        doc = doc or self.doc
+        if doc.dirty != flag:
+            doc.dirty = flag
+            if doc is self.doc:
+                self._update_title()
+            self.tabbar.redraw()
 
     def _update_status(self):
         n, total = len(self.view), len(self.entries)
@@ -1149,7 +1606,7 @@ class App:
         k = len(self.tree.selection())
         if k:
             s += "  |  %s selected" % format(k, ",")
-        if self.scanning:
+        if self.doc.scanning:
             s += "  |  scanning\u2026"
         self.lbl_count.configure(text=s)
         self._show_selected_path()
@@ -1178,24 +1635,187 @@ class App:
         self._flash_text = self._flash_job = None
         self._show_selected_path()
 
+    # ----------------------------------------------------------------- tabs
+    def _new_doc(self):
+        self.untitled_seq += 1
+        doc = Doc(self.next_id, "Untitled %d" % self.untitled_seq)
+        self.next_id += 1
+        return doc
+
+    def new_tab(self):
+        d = self._new_doc()
+        self.docs.append(d)
+        self.switch_to(d)
+
+    def switch_to(self, doc, force=False):
+        if doc is self.doc and not force:
+            return
+        if self.doc in self.docs:
+            self.doc.query = self.last_q
+        self.doc = doc
+        self.last_q = doc.query
+        self.pred = compile_filter(doc.query, self.mp_var.get())
+        self._set_query_box(doc.query)
+        self.rebuild(reset_scroll=True)
+        self._update_title()
+        self._apply_topmost()
+        self.tabbar.see(doc)
+        self.refresh(quiet=True)            # bring sizes/dates of this list up to date
+
+    def cycle_tab(self, step):
+        if len(self.docs) > 1:
+            i = (self.docs.index(self.doc) + step) % len(self.docs)
+            self.switch_to(self.docs[i])
+
+    def close_doc(self, doc):
+        """Close a tab (asks to save when it has unsaved changes). False = cancelled."""
+        if doc not in self.docs:
+            return True
+        if doc.dirty:
+            self.switch_to(doc)
+            a = messagebox.askyesnocancel(APP, 'Save changes to "%s"?' % doc.name, parent=self.root)
+            if a is None or (a and not self.save(doc)):
+                return False
+        if len(self.docs) == 1 and not doc.entries and not doc.file_path:
+            return True                     # already a single empty tab
+        idx = self.docs.index(doc)
+        doc.closed = True
+        self.docs.remove(doc)
+        self._remove_backup(doc)
+        if not self.docs:
+            self.docs.append(self._new_doc())
+        if doc is self.doc:
+            self.switch_to(self.docs[min(idx, len(self.docs) - 1)], force=True)
+        else:
+            self.tabbar.redraw()
+        return True
+
+    def close_others(self, keep):
+        for d in list(self.docs):
+            if d is not keep and not self.close_doc(d):
+                return
+
+    def close_all(self):
+        for d in list(self.docs):
+            if not self.close_doc(d):
+                return
+
+    def show_tab_menu(self, doc, ev):
+        self.switch_to(doc)
+        self._ctx_doc = doc
+        st = "normal" if doc.file_path else "disabled"
+        for label in ("Copy File Path", "Open Containing Folder"):
+            self.tab_menu.entryconfigure(label, state=st)
+        try:
+            self.tab_menu.tk_popup(ev.x_root, ev.y_root)
+        finally:
+            self.tab_menu.grab_release()
+
+    # --------------------------------------------------- settings and session
+    def _backup_path(self, doc):
+        return os.path.join(DATA_DIR, "tab-%d.efu" % doc.id)
+
+    def _remove_backup(self, doc):
+        try:
+            os.remove(self._backup_path(doc))
+        except OSError:
+            pass
+
+    def _session_tabs(self):
+        """Snapshot of all tabs. Unsaved lists are written to backup .efu files."""
+        tabs, keep = [], set()
+        for d in self.docs:
+            t = {"id": d.id, "title": d.title, "file": d.file_path, "dirty": d.dirty,
+                 "query": self.last_q if d is self.doc else d.query}
+            if d.dirty or (not d.file_path and d.entries):
+                bp = self._backup_path(d)
+                if d.rev != d.backup_rev or not os.path.exists(bp):
+                    write_list_file(bp, d.entries)
+                    d.backup_rev = d.rev
+                t["backup"] = os.path.basename(bp)
+                keep.add(t["backup"])
+            tabs.append(t)
+        for f in os.listdir(DATA_DIR):                  # drop backups of closed/saved tabs
+            if re.fullmatch(r"tab-\d+\.efu", f) and f not in keep:
+                try:
+                    os.remove(os.path.join(DATA_DIR, f))
+                except OSError:
+                    pass
+        return tabs
+
+    def save_settings(self):
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            cfg = {
+                "geometry": self.root.geometry(), "live": self.live_on,
+                "match_path": bool(self.mp_var.get()), "drop_mode": self.drop_var.get(),
+                "shell_menu": bool(self.shell_var.get()), "on_top": self.top_var.get(),
+                "sort_col": self.sort_col, "sort_desc": self.sort_desc,
+                "widths": {c[0]: int(self.tree.column(c[0], "width")) for c in COLS},
+                "tabs": self._session_tabs(), "active": self.docs.index(self.doc),
+                "next_id": self.next_id, "untitled_seq": self.untitled_seq,
+            }
+            tmp = SETTINGS_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, indent=1)
+            os.replace(tmp, SETTINGS_FILE)
+        except Exception:
+            traceback.print_exc()
+
+    def _autosave(self):
+        if self.stopping:
+            return
+        self.save_settings()
+        self.root.after(20000, self._autosave)
+
+    def _restore_session(self):
+        docs = []
+        for t in self.cfg.get("tabs") or []:
+            try:
+                d = Doc(int(t["id"]), str(t.get("title") or "Untitled"))
+                self.next_id = max(self.next_id, d.id + 1)
+                d.query = str(t.get("query") or "")
+                backup = os.path.join(DATA_DIR, str(t.get("backup") or ""))
+                if t.get("backup") and os.path.isfile(backup):
+                    if not self._load_file_into(d, backup):
+                        continue
+                    d.file_path = t.get("file") or None
+                    self.set_dirty(True, d)
+                elif t.get("file") and os.path.isfile(t["file"]):
+                    if not self._load_file_into(d, t["file"]):
+                        continue
+                elif t.get("file"):
+                    continue                      # saved list no longer exists: skip tab
+                docs.append(d)
+            except Exception:
+                traceback.print_exc()
+        if not docs:
+            docs = [self._new_doc()]
+        self.docs = docs
+        i = self.cfg.get("active", 0)
+        self.doc = docs[i if isinstance(i, int) and 0 <= i < len(docs) else 0]
+        self.tabbar.redraw()
+
     # ------------------------------------------------------- adding entries
-    def _add_rows(self, rows):
+    def _add_rows(self, doc, rows, dirty=True):
         n = 0
         for path, is_dir, size, mtime, ctime, attrs in rows:
             if not path:
                 continue
             path = os.path.normpath(path)
             key = os.path.normcase(path)
-            if key in self.index:
+            if key in doc.index:
                 continue
             self.uid_seq += 1
             e = Entry(self.uid_seq, path, is_dir, size, mtime, ctime, attrs)
-            self.entries.append(e)
-            self.by_uid[e.uid] = e
-            self.index.add(key)
+            doc.entries.append(e)
+            doc.by_uid[e.uid] = e
+            doc.index.add(key)
             n += 1
         if n:
-            self.set_dirty()
+            doc.rev += 1
+            if dirty:
+                self.set_dirty(True, doc)
         return n
 
     def add_paths(self, paths, mode=None):
@@ -1213,11 +1833,15 @@ class App:
                 if remember:
                     self.drop_var.set(mode)
                     self.save_settings()
-        self.scanning += 1
-        threading.Thread(target=self._collect, args=(paths, mode), daemon=True).start()
-        self._update_status()
+        self._start_scan(self.doc, paths, mode)
 
-    def _collect(self, paths, mode):
+    def _start_scan(self, doc, paths, mode):
+        doc.scanning += 1
+        threading.Thread(target=self._collect, args=(doc, paths, mode), daemon=True).start()
+        if doc is self.doc:
+            self._update_status()
+
+    def _collect(self, doc, paths, mode):
         """mode: items = just what was dropped; items_sub = dropped items + every file
         below them (for a dropped file: below its folder); sub_only = same, but
         without the dropped items themselves."""
@@ -1227,7 +1851,7 @@ class App:
         def push(row):
             batch.append(row)
             if len(batch) >= 2000:
-                self.q.put(("add", batch[:]))
+                self.q.put(("add", doc, batch[:]))
                 del batch[:]
         try:
             for p in paths:
@@ -1252,8 +1876,8 @@ class App:
             traceback.print_exc()
         finally:
             if batch:
-                self.q.put(("add", batch))
-            self.q.put(("done", None))
+                self.q.put(("add", doc, batch))
+            self.q.put(("done", doc, None))
 
     def _on_drop(self, ev):
         paths = list(self.root.tk.splitlist(ev.data))
@@ -1271,7 +1895,7 @@ class App:
         if d:
             self.add_paths([d])
 
-    # -------------------------------------------------- remove / clear / reset
+    # -------------------------------------------------- remove / clear
     def remove_selected(self):
         sel = {int(i) for i in self.tree.selection()}
         if not sel:
@@ -1281,110 +1905,111 @@ class App:
             if e:
                 self.index.discard(e.key)
         self.entries = [e for e in self.entries if e.uid not in sel]
+        self.doc.rev += 1
         self.set_dirty()
         self.rebuild()
         self.flash("Removed %d item(s) from the list (files on disk untouched)" % len(sel))
 
-    def _reset(self):
-        self.entries, self.by_uid, self.index, self.view = [], {}, set(), []
-        self.tree.delete(*self.tree.get_children())
-        self.file_path = None
-        self.set_dirty(False)
-        self._update_title()
-        self._update_status()
-
-    def _confirm_discard(self):
-        if self.dirty and self.entries:
-            a = messagebox.askyesnocancel(APP, "Save changes to the file list?", parent=self.root)
-            if a is None:
-                return False
-            if a and not self.save():
-                return False
-        return True
+    def _clear_doc(self, doc):
+        doc.entries, doc.by_uid, doc.index = [], {}, set()
+        doc.rev += 1
 
     def clear_list(self):
-        if self.entries and self._confirm_discard():
-            self._reset()
+        if self.entries and messagebox.askyesno(
+                APP, "Remove all %s items from this list?" % format(len(self.entries), ","),
+                parent=self.root):
+            self._clear_doc(self.doc)
+            self.set_dirty()
+            self.rebuild()
 
     # ------------------------------------------------------------ open / save
     def open_list(self):
-        if not self._confirm_discard():
-            return
-        p = filedialog.askopenfilename(
+        files = filedialog.askopenfilenames(
             parent=self.root, title="Open file list",
             filetypes=[("File lists", "*.efu *.txt *.csv"), ("All files", "*.*")])
-        if p:
-            self.load_list(p)
+        for p in files:
+            self.open_list_file(p)
 
-    def load_list(self, path):
+    def open_list_file(self, path):
+        """Open a list in a tab (reuses the tab if it is already open or still empty)."""
+        path = os.path.abspath(path)
+        for d in self.docs:
+            if d.file_path and os.path.normcase(d.file_path) == os.path.normcase(path):
+                self.switch_to(d)
+                return
+        d = self.doc
+        fresh = False
+        if d.file_path or d.entries or d.dirty or d.scanning:
+            d = self._new_doc()
+            fresh = True
+        if not self._load_file_into(d, path):
+            return
+        if fresh:
+            self.docs.append(d)
+        self.switch_to(d, force=True)
+
+    def _load_file_into(self, doc, path):
         try:
             with open(path, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
                 text = f.read()
         except OSError as ex:
             messagebox.showerror(APP, "Cannot open file:\n%s" % ex, parent=self.root)
-            return
-        self._reset()
+            return False
+        self._clear_doc(doc)
         if text.lstrip()[:8].lower() == "filename":
-            self._add_rows(parse_efu(text))
-            self.rebuild(reset_scroll=True)
-            self.refresh(quiet=True)           # fetch current sizes/dates, flag missing files
+            self._add_rows(doc, parse_efu(text), dirty=False)
         else:                                  # plain text list: one path per line
             paths = [ln.strip().strip('"') for ln in text.splitlines() if ln.strip()]
-            self._clean_after_scan = True
-            self.add_paths(paths, mode="items")
-        self.file_path = path
-        self.set_dirty(False)
-        self._update_title()
+            doc.clean_after_scan = True
+            self._start_scan(doc, paths, "items")
+        doc.file_path = path
+        self.set_dirty(False, doc)
+        return True
 
     def _write_list(self, path, entries):
-        tmp = path + ".tmp"
         try:
-            if path.lower().endswith(".txt"):
-                with open(tmp, "w", encoding="utf-8", newline="") as f:
-                    f.write("".join(e.path + "\r\n" for e in entries))
-            else:
-                with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
-                    f.write(EFU_HEADER + "\r\n")
-                    for e in entries:
-                        f.write('"%s",%s,%s,%s,%s\r\n' % (
-                            e.path.replace('"', '""'), "" if e.size is None else e.size,
-                            ts_to_ft(e.mtime), ts_to_ft(e.ctime), e.attrs or (16 if e.is_dir else 32)))
-            os.replace(tmp, path)
+            write_list_file(path, entries)
             return True
         except OSError as ex:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
             messagebox.showerror(APP, "Cannot save file:\n%s" % ex, parent=self.root)
             return False
 
-    def save(self):
-        if not self.file_path:
-            return self.save_as()
-        if self._write_list(self.file_path, self.entries):
-            self.set_dirty(False)
-            self.flash("Saved %s (%s items)" % (os.path.basename(self.file_path), format(len(self.entries), ",")))
+    def save(self, doc=None):
+        doc = doc or self.doc
+        if not doc.file_path:
+            return self.save_as(doc=doc)
+        if self._write_list(doc.file_path, doc.entries):
+            self.set_dirty(False, doc)
+            self.flash("Saved %s (%s items)" % (doc.name, format(len(doc.entries), ",")))
             return True
         return False
 
-    def save_as(self, shown=False):
+    def save_as(self, shown=False, doc=None):
+        doc = doc or self.doc
+        if doc is not self.doc:
+            self.switch_to(doc)
         p = filedialog.asksaveasfilename(
             parent=self.root, title="Save shown results as" if shown else "Save file list as",
             defaultextension=".efu",
-            initialfile=os.path.basename(self.file_path) if self.file_path and not shown else "",
+            initialfile=doc.name if doc.file_path else doc.title if not shown else "",
             filetypes=[("Everything file list", "*.efu"), ("Text path list", "*.txt"), ("All files", "*.*")])
         if not p:
             return False
-        ents = list(self.view) if shown else self.entries
+        ents = list(self.view) if shown else doc.entries
         if not self._write_list(p, ents):
             return False
         if not shown:
-            self.file_path = p
-            self.set_dirty(False)
+            doc.file_path = p
+            self.set_dirty(False, doc)
             self._update_title()
+            self.tabbar.redraw()
         self.flash("Saved %s (%s items)" % (os.path.basename(p), format(len(ents), ",")))
         return True
+
+    def save_all(self):
+        for d in list(self.docs):
+            if d.dirty and not self.save(d):
+                return
 
     # ----------------------------------------------------- refresh / live mode
     def refresh(self, quiet=False):
@@ -1398,9 +2023,10 @@ class App:
         if self.live_on:
             self.wake.set()
         self.flash("Live update " + ("on" if self.live_on else "off"))
+        self.save_settings()
 
     def _watch(self):
-        """Background thread: os.stat() every entry, report only what changed."""
+        """Background thread: os.stat() every entry of the active tab, report changes."""
         interval = LIVE_INTERVAL
         while True:
             try:
@@ -1411,7 +2037,8 @@ class App:
                 if not (forced or self.live_on):
                     continue
                 t0 = time.time()
-                snap = list(self.entries)
+                doc = self.doc
+                snap = list(doc.entries)
                 ups = []
                 for e in snap:
                     if self.stopping:
@@ -1429,19 +2056,19 @@ class App:
                             or abs(e.mtime - mtime) > 1e-3):
                         ups.append((e.uid, False, size, mtime, ctime, attrs, is_dir))
                 if ups:
-                    self.q.put(("upd", ups))
-                if forced and not getattr(self, "_quiet_refresh", False):
-                    self.q.put(("refreshed", (len(snap), len(ups))))
+                    self.q.put(("upd", doc, ups))
+                if forced and not self._quiet_refresh:
+                    self.q.put(("refreshed", doc, (len(snap), len(ups))))
                 self._quiet_refresh = False
                 interval = max(LIVE_INTERVAL, (time.time() - t0) * 4)   # stay light on huge lists
             except Exception:
                 traceback.print_exc()
                 time.sleep(2)
 
-    def _apply_updates(self, updates):
+    def _apply_updates(self, doc, updates):
         changed = []
         for uid, missing, size, mtime, ctime, attrs, is_dir in updates:
-            e = self.by_uid.get(uid)
+            e = doc.by_uid.get(uid)
             if not e:
                 continue
             if missing:
@@ -1450,7 +2077,7 @@ class App:
                 e.missing, e.is_dir = False, is_dir
                 e.size, e.mtime, e.ctime, e.attrs = size, mtime, ctime, attrs
             changed.append(e)
-        if not changed:
+        if not changed or doc is not self.doc:
             return
         if len(changed) > 200:
             self._resort_pending = True
@@ -1475,40 +2102,44 @@ class App:
                 self.root.after(120, self._pump)
 
     def _pump_once(self):
-        added, updates, finished = 0, [], 0
+        cur = self.doc
+        added, finished = 0, False
         try:
             for _ in range(500):
-                kind, data = self.q.get_nowait()
+                kind, doc, data = self.q.get_nowait()
+                if doc.closed:
+                    continue
                 if kind == "add":
-                    n = self._add_rows(data)
-                    added += n
-                    self._added_total += n
+                    n = self._add_rows(doc, data)
+                    doc.added_total += n
+                    if doc is cur:
+                        added += n
                 elif kind == "upd":
-                    updates.extend(data)
+                    self._apply_updates(doc, data)
                 elif kind == "done":
-                    finished += 1
-                elif kind == "refreshed":
+                    doc.scanning = max(0, doc.scanning - 1)
+                    if not doc.scanning:
+                        if doc.clean_after_scan:
+                            doc.clean_after_scan = False
+                            self.set_dirty(False, doc)
+                        if doc.added_total and doc is cur:
+                            self.flash("Added %s item(s)" % format(doc.added_total, ","))
+                        doc.added_total = 0
+                    if doc is cur:
+                        finished = True
+                elif kind == "refreshed" and doc is cur:
                     total, nch = data
                     self.flash("Refreshed %s items - %s" % (
                         format(total, ","), ("%d changed" % nch) if nch else "no changes"))
         except queue.Empty:
             pass
-        if updates:
-            self._apply_updates(updates)
-        if finished:
-            self.scanning = max(0, self.scanning - finished)
-            if not self.scanning:
-                if self._clean_after_scan:
-                    self.set_dirty(False)
-                    self._clean_after_scan = False
-                if self._added_total:
-                    self.flash("Added %s item(s)" % format(self._added_total, ","))
-                self._added_total = 0
+        if cur is not self.doc:
+            return                                  # tab changed while pumping
         now = time.time()
         due = self._resort_pending and now - self._last_rebuild >= max(0.5, len(self.entries) / 20000.0)
-        if finished or due or (added and (not self.scanning or now - self._last_rebuild > 1.5)):
+        if finished or due or (added and (not self.doc.scanning or now - self._last_rebuild > 1.5)):
             self.rebuild()
-        elif added or updates:
+        elif added:
             self._update_status()
 
     # ------------------------------------------------------- open / copy / ...
@@ -1526,7 +2157,7 @@ class App:
                 return
             menu = self.row_menu
         else:
-            menu = self.main_menu
+            menu = self.file_menu
         try:
             menu.tk_popup(ev.x_root, ev.y_root)
         finally:
@@ -1537,9 +2168,11 @@ class App:
         es = self.selected()
         paths = [e.path for e in es if os.path.exists(e.path)]
         one_folder = len({os.path.normcase(os.path.dirname(p)) for p in paths}) == 1
+        hashes = [(HASH_ID + i, label) for i, (label, _) in enumerate(HASHES)]
+        hashes.append((HASH_ID + len(HASHES), "*"))
         ours = [(1, "Open\tEnter", 0), (2, "Open Folder Location\tCtrl+Enter", 0), (0, None, 0),
                 (3, "Copy Full Path\tCtrl+C", 0), (4, "Copy Name", 0), (5, "Copy Folder Path", 0),
-                (0, None, 0), (6, "Remove from List\tDel", 0)]
+                (0, "CRC SHA", 0, hashes), (0, None, 0), (6, "Remove from List\tDel", 0)]
         if len(paths) > 1 and not one_folder:
             ours += [(0, None, 0), (0, "Explorer menu: select items from one folder", 1)]
             paths = []
@@ -1548,21 +2181,25 @@ class App:
             cid = shell_popup(owner, ev.x_root, ev.y_root, paths, ours)
         except Exception:
             traceback.print_exc()
-            self.flash("Explorer menu failed - using the simple menu (see the menu to turn it off)")
+            self.flash("Explorer menu failed - using the simple menu (Tools menu turns it off)")
             return False
         actions = {1: self.open_selected, 2: self.reveal_selected, 3: lambda: self.copy("path"),
                    4: lambda: self.copy("name"), 5: lambda: self.copy("folder"),
                    6: self.remove_selected}
         if cid in actions:
             actions[cid]()
+        elif HASH_ID <= cid <= HASH_ID + len(HASHES):
+            i = cid - HASH_ID
+            self.hash_selected("*" if i == len(HASHES) else [HASHES[i][1]])
         return True
 
-    def _popup_main(self):
-        b = self.btn_menu
-        try:
-            self.main_menu.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
-        finally:
-            self.main_menu.grab_release()
+    def hash_selected(self, keys):
+        files = [e for e in self.selected() if not e.is_dir]
+        if not files:
+            self.flash("Select one or more files to hash (folders are skipped)")
+            return
+        algos = HASHES if keys == "*" else [h for h in HASHES if h[1] in keys]
+        HashDialog(self, files, algos)
 
     def open_path(self, path):
         try:
@@ -1616,6 +2253,11 @@ class App:
         for e in es:
             self.reveal(e.path)
 
+    def _copy_text(self, text):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.root.update()
+
     def copy(self, what):
         es = self.selected()
         if not es:
@@ -1626,35 +2268,35 @@ class App:
             lines = [e.name for e in es]
         else:
             lines = [e.parent or e.path for e in es]
-        self.root.clipboard_clear()
-        self.root.clipboard_append("\n".join(lines))
-        self.root.update()
+        self._copy_text("\n".join(lines))
         self.flash("Copied %s to clipboard" % (lines[0] if len(lines) == 1 else "%d paths" % len(lines)))
 
     def show_help(self):
         messagebox.showinfo("Search syntax", HELP, parent=self.root)
 
-    # ------------------------------------------------------------------ exit
-    def save_settings(self):
-        try:
-            cfg = {
-                "geometry": self.root.geometry(), "live": self.live_on,
-                "match_path": bool(self.mp_var.get()), "drop_mode": self.drop_var.get(),
-                "shell_menu": bool(self.shell_var.get()),
-                "sort_col": self.sort_col, "sort_desc": self.sort_desc,
-                "widths": {c[0]: int(self.tree.column(c[0], "width")) for c in COLS},
-            }
-            with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-                json.dump(cfg, f)
-        except Exception:
-            pass
+    def show_about(self):
+        messagebox.showinfo("About", "%s\n\nSettings, session and unsaved tab backups are stored in:\n%s"
+                            % (APP, DATA_DIR), parent=self.root)
 
+    def open_data_folder(self):
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+        except OSError:
+            pass
+        self.open_path(DATA_DIR)
+
+    # ------------------------------------------------------------------ exit
     def on_close(self):
-        if not self._confirm_discard():
-            return
+        """Closing never asks: unsaved tabs are kept in the session (like Notepad++)."""
         self.stopping = True
         self.wake.set()
         self.save_settings()
+        for job in (self._qjob, self._rjob, self._flash_job):
+            if job:
+                try:
+                    self.root.after_cancel(job)
+                except tk.TclError:
+                    pass
         self.root.destroy()
 
 
@@ -1673,12 +2315,14 @@ def main():
     cfg = load_settings()
     root, dnd = make_root()
     app = App(root, dnd, cfg)
-    args = [a for a in sys.argv[1:] if a]
-    if args:
-        if len(args) == 1 and args[0].lower().endswith(".efu") and os.path.isfile(args[0]):
-            app.load_list(os.path.abspath(args[0]))
+    paths = []
+    for a in (a for a in sys.argv[1:] if a):
+        if a.lower().endswith(".efu") and os.path.isfile(a):
+            app.open_list_file(a)
         else:
-            app.add_paths([os.path.abspath(a) for a in args])
+            paths.append(os.path.abspath(a))
+    if paths:
+        app.add_paths(paths)
     root.mainloop()
 
 
