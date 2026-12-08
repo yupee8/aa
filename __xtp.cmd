@@ -116,7 +116,7 @@ $isCustom = { (Get-Code 'Mode') -eq 'CUSTOM' }
 
 $Options = @(
     @{ Id = 'Mode'; Label = 'Page setup'; Items = @(
-        @{ C = 'MANUAL'; S = 'As saved in file'; T = 'Same as manual Export (files keep their own setup)' }
+        @{ C = 'MANUAL'; S = 'As saved in file'; T = 'Same as manual Export (files keep their own setup, except Color / B&W)' }
         @{ C = 'CUSTOM'; S = 'Custom';           T = 'Custom (set the options that appear below)' }
     ) }
     @{ Id = 'Sheets'; Label = 'Sheets'; Items = @(
@@ -124,6 +124,11 @@ $Options = @(
         @{ C = 'ASK';    S = 'Pick per file';  T = 'Selection (a list opens for each file, you tick the sheets)' }
         @{ C = 'SAME';   S = 'Same for all';   T = 'Selection (same sheets for every file, typed once)' }
         @{ C = 'ACTIVE'; S = 'Active sheets';  T = 'Active sheets (as saved in each file)' }
+    ) }
+    # Print (Color / B&W) is always shown, in both "As saved in file" and "Custom". Color is the default.
+    @{ Id = 'Color'; Label = 'Print'; Items = @(
+        @{ C = 'COLOR'; S = 'Color'; T = 'Colored';         PS = @{ BlackAndWhite = $false } }
+        @{ C = 'BW';    S = 'B&W';   T = 'Black and white'; PS = @{ BlackAndWhite = $true } }
     ) }
     @{ Id = 'Paper'; Label = 'Paper'; When = $isCustom; Items = @(
         @{ C = 'A4'; S = 'A4'; T = 'A4'; PS = @{ PaperSize = 9 } }
@@ -151,10 +156,6 @@ $Options = @(
         @{ C = 'FITROWS';  S = 'Fit rows';    T = 'Fit all rows on one page';    PS = @{ Zoom = $false; FitToPagesWide = $false;  FitToPagesTall = 1 } }
         @{ C = 'NONE';     S = '100%';        T = 'No scaling (100%)';           PS = @{ Zoom = 100 } }
     ) }
-    @{ Id = 'Color'; Label = 'Print'; When = $isCustom; Items = @(
-        @{ C = 'COLOR'; S = 'Color'; T = 'Colored';         PS = @{ BlackAndWhite = $false } }
-        @{ C = 'BW';    S = 'B&W';   T = 'Black and white'; PS = @{ BlackAndWhite = $true } }
-    ) }
     @{ Id = 'Comments'; Label = 'Comments'; When = $isCustom; Items = @(
         @{ C = 'NONE';    S = 'None';     T = 'None';                                PS = @{ PrintComments = -4142 } }
         @{ C = 'INPLACE'; S = 'On sheet'; T = 'As displayed on sheet (notes only)';  PS = @{ PrintComments = 16 } }
@@ -164,7 +165,7 @@ $Options = @(
 
 # Starting choice of an option, by its code, for the window AND for quick mode.
 # Options not listed here start on their first item.
-# Example: $Preset = @{ Mode = 'CUSTOM'; Paper = 'A3'; Orient = 'LANDSCAPE'; Scaling = 'FITCOLS' }
+# Example: $Preset = @{ Mode = 'CUSTOM'; Paper = 'A3'; Orient = 'LANDSCAPE'; Scaling = 'FITCOLS'; Color = 'BW' }
 $Preset = @{ }
 
 # Current choice of every option = position in its Items list (0 = first item)
@@ -665,13 +666,21 @@ function Convert-One($excel, $job, $res) {
             for ($n = 1; $n -le $wb.Sheets.Count; $n++) { $exportIdx.Add($n) }
         }
 
-        # ---- Page setup (empty = same as manual Export: leave the file's own settings alone) ----
+        # ---- Page setup ----
+        # "As saved in file": only the Print choice (Color / B&W) is applied, everything else stays as saved.
+        # "Custom": every visible option is applied.
+        # (Empty list = nothing to apply, the file's own settings are left alone)
         $vals = Get-PageSetupValues
         if ($vals.Count -eq 0) {
             Write-Log 'Page setup: kept as saved in the file (same as manual Export)'
         }
         else {
-            Write-Log ('Page setup: ' + (Get-PageSetupText))
+            if ((Get-Code 'Mode') -eq 'MANUAL') {
+                Write-Log ('Page setup: as saved in the file, except Print = ' + (Get-PageSetupText))
+            }
+            else {
+                Write-Log ('Page setup: ' + (Get-PageSetupText))
+            }
             # Zoom must be set first: FitToPagesWide / FitToPagesTall only count once Zoom is False
             $keys = @($vals.Keys | Sort-Object { if ($_ -eq 'Zoom') { 0 } else { 1 } })
             foreach ($n in $exportIdx) {
