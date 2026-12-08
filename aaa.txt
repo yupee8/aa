@@ -379,6 +379,12 @@ def _winapi():
                               C.POINTER(VP), C.c_uint32, C.POINTER(C.c_uint32))
     a.SHBindToParent = fn(s32, "SHBindToParent", C.c_int32, VP, C.POINTER(GUID),
                           C.POINTER(VP), C.POINTER(VP))
+    a.SHGetDesktopFolder = fn(s32, "SHGetDesktopFolder", C.c_int32, C.POINTER(VP))
+    try:                                   # Windows 7+
+        a.SHCreateShellItemArrayFromIDLists = fn(s32, "SHCreateShellItemArrayFromIDLists",
+                                                 C.c_int32, C.c_uint, C.POINTER(VP), C.POINTER(VP))
+    except AttributeError:
+        a.SHCreateShellItemArrayFromIDLists = None
     a.OleInitialize = fn(o32, "OleInitialize", C.c_int32, VP)
     a.CoTaskMemFree = fn(o32, "CoTaskMemFree", None, VP)
 
@@ -393,6 +399,7 @@ def _winapi():
     a.IID_CM = guid("{000214E4-0000-0000-C000-000000000046}")
     a.IID_CM2 = guid("{000214F4-0000-0000-C000-000000000046}")
     a.IID_CM3 = guid("{BCFCE0A0-EC17-11D0-8D10-00A0C90F2719}")
+    a.BHID_SFUIOBJECT = guid("{3981E225-F559-11D3-8E3A-00C04F6837D5}")
 
     a.state = {}            # holds IContextMenu2/3 while a menu is open
 
@@ -438,26 +445,9 @@ def _release(ptr):
             pass
 
 
-def _get_context_menu(a, host, paths, pidls, com):
-    """IContextMenu for paths (all in the same folder), or 0."""
+def _cm_from_folder(a, host, folder, children, com):
+    """IShellFolder::GetUIObjectOf(IContextMenu) for child pidls of one folder."""
     C, VP = ctypes, ctypes.c_void_p
-    folder, children = 0, []
-    for path in paths:
-        pidl = VP()
-        if a.SHParseDisplayName(path, None, C.byref(pidl), 0, None) < 0 or not pidl.value:
-            continue
-        pidls.append(pidl.value)
-        f, child = VP(), VP()
-        if a.SHBindToParent(pidl.value, C.byref(a.IID_SHELLFOLDER), C.byref(f), C.byref(child)) < 0:
-            continue
-        if folder:
-            _release(f.value)            # same parent folder: one reference is enough
-        else:
-            folder = f.value
-            com.append(folder)
-        children.append(child.value)
-    if not folder or not children:
-        return 0
     arr = (VP * len(children))(*children)
     cm = VP()
     hr = _vcall(folder, 10, C.c_int32,                      # IShellFolder::GetUIObjectOf
@@ -467,6 +457,50 @@ def _get_context_menu(a, host, paths, pidls, com):
         return 0
     com.append(cm.value)
     return cm.value
+
+
+def _get_context_menu(a, host, paths, pidls, com):
+    """IContextMenu for the paths, or 0. Items of one folder use the classic route;
+    items from different folders try IShellItemArray first, then the desktop folder."""
+    C, VP = ctypes, ctypes.c_void_p
+    absolute = []
+    for path in paths:
+        pidl = VP()
+        if a.SHParseDisplayName(path, None, C.byref(pidl), 0, None) >= 0 and pidl.value:
+            pidls.append(pidl.value)
+            absolute.append(pidl.value)
+    if not absolute:
+        return 0
+    if len({os.path.normcase(os.path.dirname(p)) for p in paths}) == 1:
+        folder, children = 0, []
+        for pidl in absolute:
+            f, child = VP(), VP()
+            if a.SHBindToParent(pidl, C.byref(a.IID_SHELLFOLDER), C.byref(f), C.byref(child)) < 0:
+                continue
+            if folder:
+                _release(f.value)        # same parent folder: one reference is enough
+            else:
+                folder = f.value
+                com.append(folder)
+            children.append(child.value)
+        return _cm_from_folder(a, host, folder, children, com) if folder and children else 0
+    # ---- items from several folders
+    arr = (VP * len(absolute))(*absolute)
+    if a.SHCreateShellItemArrayFromIDLists:
+        psia, cm = VP(), VP()
+        if a.SHCreateShellItemArrayFromIDLists(len(absolute), arr, C.byref(psia)) >= 0 and psia.value:
+            com.append(psia.value)
+            hr = _vcall(psia.value, 3, C.c_int32,           # IShellItemArray::BindToHandler
+                        (VP, C.POINTER(a.GUID), C.POINTER(a.GUID), C.POINTER(VP)),
+                        None, C.byref(a.BHID_SFUIOBJECT), C.byref(a.IID_CM), C.byref(cm))
+            if hr >= 0 and cm.value:
+                com.append(cm.value)
+                return cm.value
+    desk = VP()
+    if a.SHGetDesktopFolder(C.byref(desk)) >= 0 and desk.value:
+        com.append(desk.value)
+        return _cm_from_folder(a, host, desk.value, absolute, com)
+    return 0
 
 
 def shell_popup(owner, x, y, paths, ours):
@@ -496,6 +530,9 @@ def shell_popup(owner, x, y, paths, ours):
             else:
                 a.AppendMenuW(hmenu, flags, cid, label)
         cm = _get_context_menu(a, host, paths, pidls, com) if paths else 0
+        if paths and not cm:
+            a.AppendMenuW(hmenu, 0x800, 0, None)
+            a.AppendMenuW(hmenu, 0x1, 0, "Explorer menu not available for this selection")   # grayed
         if cm:
             a.AppendMenuW(hmenu, 0x800, 0, None)
             flags = 0x100 if a.GetKeyState(0x10) & 0x8000 else 0   # Shift -> extended verbs
@@ -710,16 +747,21 @@ class Entry:
                  "mtime", "ctime", "attrs", "is_dir", "missing", "_nk", "_pk")
 
     def __init__(self, uid, path, is_dir, size, mtime, ctime, attrs):
-        self.uid, self.path = uid, path
+        self.uid = uid
+        self.is_dir, self.missing = is_dir, False
+        self.size = None if is_dir else size
+        self.mtime, self.ctime, self.attrs = mtime, ctime, attrs
+        self.set_path(path)
+
+    def set_path(self, path):
+        """(Re)compute everything that is derived from the path (used by rename)."""
+        self.path = path
         self.key = os.path.normcase(path)
         self.parent, self.name = os.path.split(path)
         if not self.name:                      # drive root such as C:\
             self.name, self.parent = path, ""
         self.lname, self.lpath = self.name.lower(), path.lower()
-        self.ext = "" if is_dir else os.path.splitext(self.name)[1][1:].lower()
-        self.size = None if is_dir else size
-        self.mtime, self.ctime, self.attrs = mtime, ctime, attrs
-        self.is_dir, self.missing = is_dir, False
+        self.ext = "" if self.is_dir else os.path.splitext(self.name)[1][1:].lower()
         self._nk = self._pk = None
 
     @property
@@ -1085,6 +1127,9 @@ class App:
         self._qjob = self._rjob = self._flash_job = None
         self._flash_text = None
         self._ctx_doc = None
+        self._editor = None                 # inline rename box: (Entry widget, list entry)
+        self._deferred = False              # a rebuild was postponed while renaming
+        self.prune_on = bool(cfg.get("prune_deleted", True))
 
         self._style()
         self._build()
@@ -1167,6 +1212,7 @@ class App:
         self.shell_var = tk.BooleanVar(value=bool(self.cfg.get("shell_menu", True)))
         ot = self.cfg.get("on_top", "never")
         self.top_var = tk.StringVar(value=ot if ot in ("never", "always", "search") else "never")
+        self.prune_var = tk.BooleanVar(value=self.prune_on)
 
         # status bar (packed first so it keeps its place at the bottom)
         bar = ttk.Frame(r, padding=(S(6), S(2)))
@@ -1212,7 +1258,11 @@ class App:
             else:
                 hsb.grid()
             hsb.set(lo, hi)
-        t.configure(yscrollcommand=vsb.set, xscrollcommand=hset)
+        def vset(lo, hi):
+            vsb.set(lo, hi)
+            if self._editor:                 # scrolling ends an inline rename
+                self._end_edit(True)
+        t.configure(yscrollcommand=vset, xscrollcommand=hset)
         t.grid(row=0, column=0, sticky="nsew")
         vsb.grid(row=0, column=1, sticky="ns")
         hsb.grid(row=1, column=0, sticky="ew")
@@ -1236,12 +1286,39 @@ class App:
 
     def _menus(self):
         def top_menu(label):
-            mb = tk.Menubutton(self.menubar, text=label, bg=BG, fg=FG, activebackground=HOVER,
-                               activeforeground=FG, bd=0, relief="flat", highlightthickness=0,
-                               padx=self.S(9), pady=self.S(3), font=self.font, takefocus=0)
-            mb.pack(side="left")
-            menu = self._mk_menu(mb)
-            mb.configure(menu=menu)
+            lb = tk.Label(self.menubar, text=label, bg=BG, fg=FG, font=self.font,
+                          padx=self.S(9), pady=self.S(3))
+            lb.pack(side="left")
+            menu = self._mk_menu(lb)
+            state = {"open": False}
+
+            def paint(kind):
+                lb.configure(bg={"normal": BG, "hover": HOVER, "open": SEL}[kind])
+
+            def closed(_ev=None):
+                if state["open"]:
+                    state["open"] = False
+                    try:
+                        inside = lb.winfo_containing(*lb.winfo_pointerxy()) is lb
+                    except (KeyError, tk.TclError):
+                        inside = False
+                    paint("hover" if inside else "normal")
+
+            def popup(_ev=None):
+                state["open"] = True
+                paint("open")                  # stays highlighted while the menu is open
+                lb.update_idletasks()
+                try:
+                    menu.tk_popup(lb.winfo_rootx(), lb.winfo_rooty() + lb.winfo_height())
+                finally:
+                    menu.grab_release()
+                    if IS_WIN:                 # on Windows tk_popup blocks until the menu closes
+                        closed()
+
+            lb.bind("<Enter>", lambda e: None if state["open"] else paint("hover"))
+            lb.bind("<Leave>", lambda e: None if state["open"] else paint("normal"))
+            lb.bind("<Button-1>", popup)
+            menu.bind("<Unmap>", closed)
             return menu
 
         m = self.file_menu = top_menu("File")
@@ -1269,6 +1346,8 @@ class App:
         m.add_command(label="Copy Folder Path", command=lambda: self.copy("folder"))
         m.add_cascade(label="CRC SHA", menu=self._hash_menu(m))
         m.add_separator()
+        m.add_command(label="Rename", accelerator="F2", command=self.begin_rename)
+        m.add_separator()
         m.add_command(label="Select All", accelerator="Ctrl+A", command=self.select_all)
         m.add_command(label="Remove from List", accelerator="Del", command=self.remove_selected)
         m.add_command(label="Clear List", command=self.clear_list)
@@ -1276,6 +1355,8 @@ class App:
         m = top_menu("View")
         m.add_command(label="Refresh", accelerator="F5", command=self.refresh)
         m.add_checkbutton(label="Live Update", variable=self.live_var, command=self._toggle_live)
+        m.add_checkbutton(label="Remove Deleted Items on Refresh", variable=self.prune_var,
+                          command=self._toggle_prune)
         m.add_separator()
         sub = self._mk_menu(m)
         for val, label in (("never", "Never"), ("always", "Always"), ("search", "While Searching")):
@@ -1321,6 +1402,7 @@ class App:
         c.add_command(label="Copy Folder Path", command=lambda: self.copy("folder"))
         c.add_cascade(label="CRC SHA", menu=self._hash_menu(c))
         c.add_separator()
+        c.add_command(label="Rename", accelerator="F2", command=self.begin_rename)
         c.add_command(label="Select All", accelerator="Ctrl+A", command=self.select_all)
         c.add_command(label="Remove from List", accelerator="Del", command=self.remove_selected)
 
@@ -1342,6 +1424,7 @@ class App:
         t.bind("<Return>", lambda ev: self.open_selected())
         t.bind("<Control-Return>", lambda ev: self.reveal_selected())
         t.bind("<Delete>", lambda ev: self.remove_selected())
+        t.bind("<F2>", lambda ev: (self.begin_rename(), "break")[1])
         t.bind("<Control-a>", lambda ev: (self.select_all(), "break")[1])
         t.bind("<Control-c>", lambda ev: (self.copy("path"), "break")[1])
         t.bind("<Button-3>", self._ctx)
@@ -1525,6 +1608,9 @@ class App:
 
     def rebuild(self, keep=True, reset_scroll=False):
         t = self.tree
+        if self._editor:
+            self._end_edit(False, allow_rebuild=False)
+        self._deferred = False
         w = int(t.column("path", "width"))
         if w != self._pw:
             self._pw = w
@@ -1750,6 +1836,7 @@ class App:
                 "geometry": self.root.geometry(), "live": self.live_on,
                 "match_path": bool(self.mp_var.get()), "drop_mode": self.drop_var.get(),
                 "shell_menu": bool(self.shell_var.get()), "on_top": self.top_var.get(),
+                "prune_deleted": self.prune_on,
                 "sort_col": self.sort_col, "sort_desc": self.sort_desc,
                 "widths": {c[0]: int(self.tree.column(c[0], "width")) for c in COLS},
                 "tabs": self._session_tabs(), "active": self.docs.index(self.doc),
@@ -1896,19 +1983,143 @@ class App:
             self.add_paths([d])
 
     # -------------------------------------------------- remove / clear
+    def _drop_uids(self, doc, uids):
+        """Remove entries (a set of uids) from a list."""
+        for uid in uids:
+            x = doc.by_uid.pop(uid, None)
+            if x:
+                doc.index.discard(x.key)
+        doc.entries = [x for x in doc.entries if x.uid not in uids]
+        doc.rev += 1
+        self.set_dirty(True, doc)
+
     def remove_selected(self):
         sel = {int(i) for i in self.tree.selection()}
         if not sel:
             return
-        for uid in sel:
-            e = self.by_uid.pop(uid, None)
-            if e:
-                self.index.discard(e.key)
-        self.entries = [e for e in self.entries if e.uid not in sel]
-        self.doc.rev += 1
-        self.set_dirty()
+        self._drop_uids(self.doc, sel)
         self.rebuild()
         self.flash("Removed %d item(s) from the list (files on disk untouched)" % len(sel))
+
+    def _toggle_prune(self):
+        self.prune_on = bool(self.prune_var.get())
+        self.flash("Refresh now %s deleted items" % ("removes" if self.prune_on else "keeps (marks)"))
+        self.save_settings()
+
+    # ---------------------------------------------------------------- rename (F2)
+    def begin_rename(self):
+        """F2: edit the name of the focused row in place and rename the file on disk."""
+        if self._editor:
+            return
+        t = self.tree
+        sel = t.selection()
+        if not sel:
+            return
+        iid = t.focus() if t.focus() in sel else sel[0]
+        e = self.by_uid.get(int(iid))
+        if e is None:
+            return
+        if not e.parent:
+            self.flash("A drive can't be renamed here")
+            return
+        if not os.path.exists(e.path):
+            self.flash("Not found: " + e.path)
+            return
+        t.see(iid)
+        self.root.update_idletasks()
+        box = t.bbox(iid, "name")
+        if not box:
+            return
+        x, y, w, h = box
+        ent = tk.Entry(t, bg=FIELD, fg=FG, insertbackground=FG, relief="flat", bd=0,
+                       selectbackground=SEL, selectforeground="#ffffff", font=self.font,
+                       highlightthickness=1, highlightbackground=ACCENT, highlightcolor=ACCENT)
+        ent.insert(0, e.name)
+        stem = len(e.name) if e.is_dir else len(os.path.splitext(e.name)[0])
+        ent.select_range(0, stem)               # like Explorer: select the name, not the extension
+        ent.icursor(stem)
+        width = min(max(w, self.S(160)), max(self.S(60), t.winfo_width() - x))
+        ent.place(x=x, y=y, width=width, height=h)
+        ent.bind("<Return>", lambda ev: self._end_edit(True))
+        ent.bind("<KP_Enter>", lambda ev: self._end_edit(True))
+        ent.bind("<Escape>", lambda ev: self._end_edit(False))
+        ent.bind("<FocusOut>", lambda ev: self._end_edit(True))
+        self._editor = (ent, e)
+        ent.focus_set()
+
+    def _end_edit(self, commit, allow_rebuild=True):
+        ed = self._editor
+        if not ed:
+            return
+        self._editor = None
+        ent, e = ed
+        new = ent.get()
+        try:
+            ent.destroy()
+        except tk.TclError:
+            pass
+        try:
+            self.tree.focus_set()
+        except tk.TclError:
+            pass
+        if commit:
+            self._do_rename(e, new)
+        if allow_rebuild and self._deferred:
+            self.rebuild()
+
+    def _do_rename(self, e, new):
+        new = new.strip()
+        if not new or new == e.name:
+            return False
+        bad = '<>:"/\\|?*' if IS_WIN else "/"
+        if any(c in bad or ord(c) < 32 for c in new) or new in (".", ".."):
+            messagebox.showerror(APP, "A file name can't contain any of the following characters:\n"
+                                 + "  ".join(bad), parent=self.root)
+            return False
+        old = e.path
+        dest = os.path.join(e.parent, new)
+        if os.path.normcase(dest) != os.path.normcase(old) and os.path.exists(dest):
+            messagebox.showerror(APP, 'A file or folder named "%s" already exists.' % new,
+                                 parent=self.root)
+            return False
+        try:
+            os.rename(old, dest)                 # plain rename: no handle is kept, no lock
+        except OSError as ex:
+            messagebox.showerror(APP, "Cannot rename:\n%s" % ex, parent=self.root)
+            return False
+        self._apply_rename(old, dest)
+        self.rebuild()
+        iid = str(e.uid)
+        if self.tree.exists(iid):
+            self.tree.selection_set(iid)
+            self.tree.focus(iid)
+            self.tree.see(iid)
+        self.flash('Renamed to "%s"' % new)
+        return True
+
+    def _apply_rename(self, old, dest):
+        """Update every list (all tabs) that contains the renamed file or folder."""
+        okey, nkey = os.path.normcase(old), os.path.normcase(dest)
+        prefix = okey + os.sep
+        for doc in self.docs:
+            changed = False
+            if nkey != okey:                     # drop stale entries that already pointed at the new name
+                stale = {x.uid for x in doc.entries if x.key == nkey}
+                if stale:
+                    self._drop_uids(doc, stale)
+                    changed = True
+            for x in doc.entries:
+                if x.key == okey:
+                    x.set_path(dest)
+                    x.missing = False
+                    changed = True
+                elif x.key.startswith(prefix):   # a renamed folder moves everything below it
+                    x.set_path(dest + x.path[len(old):])
+                    changed = True
+            if changed:
+                doc.index = {x.key for x in doc.entries}
+                doc.rev += 1
+                self.set_dirty(True, doc)
 
     def _clear_doc(self, doc):
         doc.entries, doc.by_uid, doc.index = [], {}, set()
@@ -2025,6 +2236,15 @@ class App:
         self.flash("Live update " + ("on" if self.live_on else "off"))
         self.save_settings()
 
+    @staticmethod
+    def _drive_ok(path, cache):
+        """Is the drive/share of path reachable? (An unplugged drive must not look like 'deleted'.)"""
+        d = os.path.splitdrive(path)[0]
+        ok = cache.get(d)
+        if ok is None:
+            ok = cache[d] = os.path.exists(d + os.sep if d else os.sep)
+        return ok
+
     def _watch(self):
         """Background thread: os.stat() every entry of the active tab, report changes."""
         interval = LIVE_INTERVAL
@@ -2032,21 +2252,25 @@ class App:
             try:
                 forced = self.wake.wait(interval if self.live_on else None)
                 self.wake.clear()
+                quiet, self._quiet_refresh = self._quiet_refresh, False
                 if self.stopping:
                     return
                 if not (forced or self.live_on):
                     continue
+                prune = forced and not quiet and self.prune_on   # only the Refresh button / F5
                 t0 = time.time()
                 doc = self.doc
                 snap = list(doc.entries)
-                ups = []
+                ups, dead, drives = [], [], {}
                 for e in snap:
                     if self.stopping:
                         return
                     try:
                         st = os.stat(e.path)
                     except (FileNotFoundError, NotADirectoryError):
-                        if not e.missing:
+                        if prune and self._drive_ok(e.path, drives):
+                            dead.append(e.uid)
+                        elif not e.missing:
                             ups.append((e.uid, True, None, None, None, None, None))
                         continue
                     except OSError:
@@ -2057,9 +2281,10 @@ class App:
                         ups.append((e.uid, False, size, mtime, ctime, attrs, is_dir))
                 if ups:
                     self.q.put(("upd", doc, ups))
-                if forced and not self._quiet_refresh:
-                    self.q.put(("refreshed", doc, (len(snap), len(ups))))
-                self._quiet_refresh = False
+                if dead:
+                    self.q.put(("prune", doc, dead))
+                if forced and not quiet:
+                    self.q.put(("refreshed", doc, (len(snap), len(ups), len(dead))))
                 interval = max(LIVE_INTERVAL, (time.time() - t0) * 4)   # stay light on huge lists
             except Exception:
                 traceback.print_exc()
@@ -2103,7 +2328,7 @@ class App:
 
     def _pump_once(self):
         cur = self.doc
-        added, finished = 0, False
+        added, finished, pruned = 0, False, False
         try:
             for _ in range(500):
                 kind, doc, data = self.q.get_nowait()
@@ -2116,6 +2341,9 @@ class App:
                         added += n
                 elif kind == "upd":
                     self._apply_updates(doc, data)
+                elif kind == "prune":
+                    self._drop_uids(doc, set(data))
+                    pruned = pruned or doc is cur
                 elif kind == "done":
                     doc.scanning = max(0, doc.scanning - 1)
                     if not doc.scanning:
@@ -2128,17 +2356,25 @@ class App:
                     if doc is cur:
                         finished = True
                 elif kind == "refreshed" and doc is cur:
-                    total, nch = data
-                    self.flash("Refreshed %s items - %s" % (
-                        format(total, ","), ("%d changed" % nch) if nch else "no changes"))
+                    total, nch, nrem = data
+                    parts = []
+                    if nch:
+                        parts.append("%d changed" % nch)
+                    if nrem:
+                        parts.append("%d deleted removed" % nrem)
+                    self.flash("Refreshed %s items - %s" % (format(total, ","),
+                                                           ", ".join(parts) or "no changes"))
         except queue.Empty:
             pass
         if cur is not self.doc:
             return                                  # tab changed while pumping
         now = time.time()
         due = self._resort_pending and now - self._last_rebuild >= max(0.5, len(self.entries) / 20000.0)
-        if finished or due or (added and (not self.doc.scanning or now - self._last_rebuild > 1.5)):
-            self.rebuild()
+        if finished or pruned or due or (added and (not self.doc.scanning or now - self._last_rebuild > 1.5)):
+            if self._editor:
+                self._deferred = True               # don't pull rows away under an open rename box
+            else:
+                self.rebuild()
         elif added:
             self._update_status()
 
@@ -2165,17 +2401,13 @@ class App:
 
     def _shell_popup(self, ev):
         """Native Windows menu: our commands on top, Explorer's below. False = failed."""
-        es = self.selected()
-        paths = [e.path for e in es if os.path.exists(e.path)]
-        one_folder = len({os.path.normcase(os.path.dirname(p)) for p in paths}) == 1
+        paths = [e.path for e in self.selected() if os.path.exists(e.path)]
         hashes = [(HASH_ID + i, label) for i, (label, _) in enumerate(HASHES)]
         hashes.append((HASH_ID + len(HASHES), "*"))
         ours = [(1, "Open\tEnter", 0), (2, "Open Folder Location\tCtrl+Enter", 0), (0, None, 0),
                 (3, "Copy Full Path\tCtrl+C", 0), (4, "Copy Name", 0), (5, "Copy Folder Path", 0),
-                (0, "CRC SHA", 0, hashes), (0, None, 0), (6, "Remove from List\tDel", 0)]
-        if len(paths) > 1 and not one_folder:
-            ours += [(0, None, 0), (0, "Explorer menu: select items from one folder", 1)]
-            paths = []
+                (0, "CRC SHA", 0, hashes), (0, None, 0),
+                (7, "Rename\tF2", 0), (6, "Remove from List\tDel", 0)]
         try:
             owner = _winapi().GetParent(self.root.winfo_id())
             cid = shell_popup(owner, ev.x_root, ev.y_root, paths, ours)
@@ -2185,7 +2417,7 @@ class App:
             return False
         actions = {1: self.open_selected, 2: self.reveal_selected, 3: lambda: self.copy("path"),
                    4: lambda: self.copy("name"), 5: lambda: self.copy("folder"),
-                   6: self.remove_selected}
+                   6: self.remove_selected, 7: self.begin_rename}
         if cid in actions:
             actions[cid]()
         elif HASH_ID <= cid <= HASH_ID + len(HASHES):
