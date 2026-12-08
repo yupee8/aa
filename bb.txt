@@ -1,0 +1,1189 @@
+@echo off
+setlocal
+
+rem ======================================================================
+rem  Word to PDF (window version)
+rem  Drag and drop one or more Word files onto this file, or double-click
+rem  it and add the files in the window.
+rem
+rem  QUICK MODE SWITCH (change the number on the "set" line below)
+rem     0 = open the window and wait until you press "Convert to PDF"
+rem     1 = quick mode: open the window, convert right away with the default
+rem         settings (see "Preset" in the PowerShell code to change them),
+rem         and close the window by itself when everything went fine
+rem ======================================================================
+set "WD_QUIET=0"
+
+rem ======================================================================
+rem  This batch part only collects the dropped files and starts PowerShell.
+rem  Everything else (window, page setup, export) is the PowerShell code
+rem  below the marker line near the end of this file.
+rem  To change options, edit the SETTINGS TABLE at the top of that code.
+rem ======================================================================
+
+rem Paths go to PowerShell through environment variables (keeps Japanese names and symbols intact)
+set "WD_SELF=%~f0"
+
+rem ---- Collect every dropped file into numbered variables WD_FILE_1, WD_FILE_2, ... (none is fine) ----
+set /a WD_COUNT=0
+:collect
+if "%~1"=="" goto collected
+set /a WD_COUNT+=1
+set "WD_FILE_%WD_COUNT%=%~f1"
+shift
+goto collect
+:collected
+
+rem ---- Run the PowerShell code stored at the bottom of this file (-STA is needed for windows) ----
+powershell -NoProfile -STA -ExecutionPolicy Bypass -Command "$s=[IO.File]::ReadAllText($env:WD_SELF); Invoke-Expression $s.Substring($s.IndexOf('#PS'+'_START'))"
+set "WD_EXIT=%errorlevel%"
+
+rem Normal use never needs this: the window reports its own problems. Only a crash of the script itself waits here.
+if not "%WD_EXIT%"=="0" (
+    echo.
+    echo The script stopped with an error ^(exit code %WD_EXIT%^).
+    pause
+)
+exit /b %WD_EXIT%
+
+#PS_START
+$ErrorActionPreference = 'Stop'
+$nf = [System.Text.NormalizationForm]::FormKC   # folds full-width / half-width variants
+
+# Quick mode = no questions, converts right away (switch is the WD_QUIET line at the top of this file)
+$Quiet = ($env:WD_QUIET -eq '1')
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+# Small helpers: hide the black console window, sharp text on high-DPI screens, dark title bar and scroll bars
+try {
+    Add-Type -Namespace WdPdf -Name Native -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow();
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr hWnd, int nCmdShow);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+[System.Runtime.InteropServices.DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(System.IntPtr hwnd, int attr, ref int value, int size);
+[System.Runtime.InteropServices.DllImport("uxtheme.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] public static extern int SetWindowTheme(System.IntPtr hWnd, string subApp, string subIdList);
+'@
+    [void][WdPdf.Native]::SetProcessDPIAware()
+} catch {}
+
+function Set-Console([bool]$show) {
+    try {
+        $h = [WdPdf.Native]::GetConsoleWindow()
+        if ($h -ne [IntPtr]::Zero) {
+            $mode = 0
+            if ($show) { $mode = 5 }
+            [void][WdPdf.Native]::ShowWindow($h, $mode)
+        }
+    } catch {}
+}
+
+# Dark title bar (Windows 10 1903+ / Windows 11). Ignored where not supported.
+function Set-DarkTitle($f) {
+    try {
+        $v = 1
+        $r = [WdPdf.Native]::DwmSetWindowAttribute($f.Handle, 20, [ref]$v, 4)
+        if ($r -ne 0) { [void][WdPdf.Native]::DwmSetWindowAttribute($f.Handle, 19, [ref]$v, 4) }
+    } catch {}
+}
+
+# Dark scroll bars for list and text boxes. Ignored where not supported.
+function Set-DarkScroll($ctl) {
+    try { [void][WdPdf.Native]::SetWindowTheme($ctl.Handle, 'DarkMode_Explorer', $null) } catch {}
+}
+
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+# =====================================================================================
+#  1. SETTINGS TABLE
+#     The settings area of the window is generated from this table.
+#     To add, remove or reorder an option, edit only this table.
+#
+#       Id      internal name
+#       Label   name shown in the window
+#       Items   the choices, shown as toggle buttons (the FIRST one is the default)
+#                 C   code the script checks
+#                 S   short text on the button
+#                 T   full text (shown when the mouse rests on the button)
+#                 PS  (optional) Word PageSetup properties this choice sets, for example
+#                       PS = @{ Orientation = 1; TopMargin = 36 }
+#       When    (optional) the option is only shown when this returns $true
+#
+#     Word has no "fit to page" scaling, so that option of the Excel version does not exist here.
+#     "Print = B&W" is not a Word setting either: before the export the script makes the document
+#     black and white inside Word (text black, shading removed, pictures and shapes gray). This is
+#     done on a temporary copy that is closed without saving, so nothing is ever written back.
+# =====================================================================================
+function Inch([double]$x) { $x * 72 }          # Word margins are in points (1 inch = 72 points)
+
+$isCustom = { (Get-Code 'Mode') -eq 'CUSTOM' }
+
+$Options = @(
+    @{ Id = 'Mode'; Label = 'Page setup'; Items = @(
+        @{ C = 'MANUAL'; S = 'As saved in file'; T = 'Same as manual Export (files keep their own setup)' }
+        @{ C = 'CUSTOM'; S = 'Custom';           T = 'Custom (set the options that appear below)' }
+    ) }
+    @{ Id = 'Pages'; Label = 'Pages'; Items = @(
+        @{ C = 'WHOLE'; S = 'Whole document'; T = 'Entire document' }
+        @{ C = 'ASK';   S = 'Pick per file';  T = 'Page range (a window opens for each file, you type the pages)' }
+        @{ C = 'SAME';  S = 'Same for all';   T = 'Page range (same pages for every file, typed once)' }
+    ) }
+    # Print (Color / B&W) is always shown, in both "As saved in file" and "Custom". Color is the default.
+    @{ Id = 'Color'; Label = 'Print'; Items = @(
+        @{ C = 'COLOR'; S = 'Color'; T = 'Colored' }
+        @{ C = 'BW';    S = 'B&W';   T = 'Black and white (text black, no shading, pictures gray)' }
+    ) }
+    @{ Id = 'Paper'; Label = 'Paper'; When = $isCustom; Items = @(
+        @{ C = 'A4'; S = 'A4'; T = 'A4'; PS = @{ PaperSize = 7 } }
+        @{ C = 'A3'; S = 'A3'; T = 'A3'; PS = @{ PaperSize = 6 } }
+    ) }
+    @{ Id = 'Orient'; Label = 'Orientation'; When = $isCustom; Items = @(
+        @{ C = 'PORTRAIT';  S = 'Portrait';  T = 'Portrait (every section of the document)';  PS = @{ Orientation = 0 } }
+        @{ C = 'LANDSCAPE'; S = 'Landscape'; T = 'Landscape (every section of the document)'; PS = @{ Orientation = 1 } }
+    ) }
+    @{ Id = 'Margins'; Label = 'Margins'; When = $isCustom; Items = @(
+        @{ C = 'NORMAL'; S = 'Normal'; T = 'Normal  (all sides 1", header/footer 0.5")';       PS = @{ LeftMargin = (Inch 1);   RightMargin = (Inch 1);   TopMargin = (Inch 1);   BottomMargin = (Inch 1);   HeaderDistance = (Inch 0.5); FooterDistance = (Inch 0.5) } }
+        @{ C = 'NARROW'; S = 'Narrow'; T = 'Narrow  (all sides 0.5", header/footer 0.5")';     PS = @{ LeftMargin = (Inch 0.5); RightMargin = (Inch 0.5); TopMargin = (Inch 0.5); BottomMargin = (Inch 0.5); HeaderDistance = (Inch 0.5); FooterDistance = (Inch 0.5) } }
+        @{ C = 'WIDE';   S = 'Wide';   T = 'Wide  (L/R 2", T/B 1", header/footer 0.5")';       PS = @{ LeftMargin = (Inch 2);   RightMargin = (Inch 2);   TopMargin = (Inch 1);   BottomMargin = (Inch 1);   HeaderDistance = (Inch 0.5); FooterDistance = (Inch 0.5) } }
+    ) }
+    @{ Id = 'VAlign'; Label = 'Vertical align'; When = $isCustom; Items = @(
+        @{ C = 'KEEP';   S = 'Keep';   T = "Keep each section's own setting"; PS = @{} }
+        @{ C = 'TOP';    S = 'Top';    T = 'Top of the page';                 PS = @{ VerticalAlignment = 0 } }
+        @{ C = 'CENTER'; S = 'Center'; T = 'Centered on the page';            PS = @{ VerticalAlignment = 1 } }
+    ) }
+    @{ Id = 'Markup'; Label = 'Markup'; When = $isCustom; Items = @(
+        @{ C = 'CONTENT'; S = 'None';       T = 'Document only (no comments or tracked changes)' }
+        @{ C = 'MARKUP';  S = 'As shown';   T = 'Document with markup (comments and tracked changes as shown)' }
+    ) }
+)
+
+# Starting choice of an option, by its code, for the window AND for quick mode.
+# Options not listed here start on their first item.
+# Example: $Preset = @{ Mode = 'CUSTOM'; Paper = 'A3'; Orient = 'LANDSCAPE'; Margins = 'NARROW'; Color = 'BW' }
+$Preset = @{ }
+
+# Current choice of every option = position in its Items list (0 = first item)
+$Cfg = @{}
+foreach ($o in $Options) {
+    $Cfg[$o.Id] = 0
+    if ($Preset.ContainsKey($o.Id)) {
+        for ($i = 0; $i -lt $o.Items.Count; $i++) {
+            if ($o.Items[$i].C -eq $Preset[$o.Id]) { $Cfg[$o.Id] = $i }
+        }
+    }
+}
+
+# Small shared state for the window
+$UI = @{ Shared = $null; Busy = $false }
+
+$okExt = @('.doc', '.docx', '.docm', '.dot', '.dotx', '.dotm', '.rtf', '.odt')
+
+# =====================================================================================
+#  2. SETTINGS HELPERS
+# =====================================================================================
+function Get-Code([string]$id) {
+    foreach ($o in $Options) {
+        if ($o.Id -eq $id) { return $o.Items[$Cfg[$id]].C }
+    }
+}
+
+function Test-Active($o) {
+    if ($o.When) { return [bool](& $o.When) }
+    return $true
+}
+
+# All Word PageSetup properties to set, collected from the active options. Empty = leave the files alone
+function Get-PageSetupValues {
+    $vals = @{}
+    foreach ($o in $Options) {
+        if (-not (Test-Active $o)) { continue }
+        $item = $o.Items[$Cfg[$o.Id]]
+        if ($item.ContainsKey('PS')) {
+            foreach ($k in $item.PS.Keys) { $vals[$k] = $item.PS[$k] }
+        }
+    }
+    return $vals
+}
+
+# Short text of the chosen page setup, for the progress output
+function Get-PageSetupText {
+    $parts = @()
+    foreach ($o in $Options) {
+        if (-not (Test-Active $o)) { continue }
+        $item = $o.Items[$Cfg[$o.Id]]
+        if ($item.ContainsKey('PS') -and $item.PS.Count -gt 0) { $parts += ($item.T -replace '\s*\(.*$', '') }
+    }
+    return ($parts -join ', ')
+}
+
+# =====================================================================================
+#  3. LOOK AND WINDOW HELPERS
+# =====================================================================================
+function Rgb([int]$r, [int]$g, [int]$b) { [System.Drawing.Color]::FromArgb($r, $g, $b) }
+
+# Colours of the dark theme (change them here)
+$Pal = @{
+    Bg       = (Rgb 32 32 32)       # window
+    Field    = (Rgb 24 24 24)       # file list, log
+    Btn      = (Rgb 52 52 52)       # toggle / button
+    BtnHover = (Rgb 68 68 68)
+    Off      = (Rgb 58 58 58)       # disabled main button
+    Text     = (Rgb 228 228 228)
+    Muted    = (Rgb 140 140 140)
+    BtnText  = (Rgb 190 190 190)
+    Accent   = (Rgb 0 103 192)
+    AccentHi = (Rgb 20 122 214)
+    Ok       = (Rgb 108 203 95)
+    Err      = (Rgb 240 113 120)
+    Warn     = (Rgb 229 192 123)
+    Head     = (Rgb 97 175 239)
+}
+
+$UIFont   = New-Object System.Drawing.Font('Segoe UI', 8)   # font size of the whole window
+$MonoFont = New-Object System.Drawing.Font('Consolas', 8)    # font size of the log
+
+# Pixels for a 96-DPI design value, so the layout follows the Windows display scaling.
+# $Compact shrinks every size, gap and button together (1 = normal, smaller = tighter).
+$Compact = 0.88
+$gfx = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
+$Scale = $gfx.DpiX / 96 * $Compact
+$gfx.Dispose()
+function Px([double]$v) { [int][Math]::Round($v * $Scale) }
+function Pt([double]$x, [double]$y) { New-Object System.Drawing.Point((Px $x), (Px $y)) }
+function Sz([double]$w, [double]$h) { New-Object System.Drawing.Size((Px $w), (Px $h)) }
+function Get-TextWidth([string]$t) { [System.Windows.Forms.TextRenderer]::MeasureText($t, $UIFont).Width }
+
+# Flat dark button. Fixed position / size (used in the small dialogs)
+function New-DarkButton([string]$text, [double]$x, [double]$y, [double]$w, [double]$h, [bool]$primary = $false) {
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text      = $text
+    $b.Location  = Pt $x $y
+    $b.Size      = Sz $w $h
+    $b.FlatStyle = 'Flat'
+    $b.FlatAppearance.BorderSize = 0
+    $b.ForeColor = $Pal.Text
+    $b.UseVisualStyleBackColor = $false
+    if ($primary) {
+        $b.BackColor = $Pal.Accent
+        $b.FlatAppearance.MouseOverBackColor = $Pal.AccentHi
+    }
+    else {
+        $b.BackColor = $Pal.Btn
+        $b.FlatAppearance.MouseOverBackColor = $Pal.BtnHover
+    }
+    return $b
+}
+
+# Small dark dialog window
+function New-DarkForm([string]$title, [double]$w, [double]$h) {
+    $d = New-Object System.Windows.Forms.Form
+    $d.Text            = $title
+    $d.AutoScaleMode   = 'None'
+    $d.Font            = $UIFont
+    $d.BackColor       = $Pal.Bg
+    $d.ForeColor       = $Pal.Text
+    $d.StartPosition   = 'CenterParent'
+    $d.FormBorderStyle = 'FixedDialog'
+    $d.MaximizeBox     = $false
+    $d.MinimizeBox     = $false
+    $d.ShowInTaskbar   = $false
+    $d.ClientSize      = Sz $w $h
+    $d.Add_HandleCreated({ Set-DarkTitle $this })
+    return $d
+}
+
+function Show-Msg([string]$text, [string]$icon = 'Information') {
+    [void][System.Windows.Forms.MessageBox]::Show($form, $text, 'Word to PDF', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]$icon)
+}
+
+# Add a line to the log box (colour by kind) and let the window repaint
+function Write-Log([string]$text, [string]$kind = '') {
+    $color = switch ($kind) {
+        'ok'    { $Pal.Ok }
+        'err'   { $Pal.Err }
+        'warn'  { $Pal.Warn }
+        'head'  { $Pal.Head }
+        default { $Pal.Text }
+    }
+    $log.SelectionStart  = $log.TextLength
+    $log.SelectionLength = 0
+    $log.SelectionColor  = $color
+    $log.AppendText($text + "`r`n")
+    $log.SelectionColor  = $Pal.Text
+    $log.ScrollToCaret()
+    [System.Windows.Forms.Application]::DoEvents()
+}
+
+# Thin progress line under the settings
+function Set-Progress([int]$done, [int]$total) {
+    $w = 0
+    if ($total -gt 0) { $w = [int]($barBack.ClientSize.Width * $done / $total) }
+    $barFill.Width = $w
+    [System.Windows.Forms.Application]::DoEvents()
+}
+
+# Show / hide / enable controls to match the current state (settings, busy, number of files)
+function Update-Ui {
+    $idle = -not $UI.Busy
+    foreach ($o in $Options) {
+        $r = $Ctl[$o.Id].Row
+        $r.Visible = [bool](Test-Active $o)
+        $r.Enabled = ($idle -and (-not $Quiet))
+    }
+    $n = $lst.Items.Count
+    $lblFiles.Text = ('FILES  ({0})     drag and drop more files here' -f $n)
+    $btnAdd.Enabled    = $idle
+    $btnRemove.Enabled = $idle
+    $btnClear.Enabled  = $idle
+    $btnGo.Enabled     = ($idle -and $n -gt 0)
+    if ($btnGo.Enabled) { $btnGo.BackColor = $Pal.Accent } else { $btnGo.BackColor = $Pal.Off }
+    if ($UI.Busy) { $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor }
+    else          { $form.Cursor = [System.Windows.Forms.Cursors]::Default }
+}
+
+# Add files to the list (used by drag and drop, the Add button and the files dropped on the .cmd)
+function Add-Files($paths) {
+    if ($UI.Busy) { return }
+    foreach ($p in @($paths)) {
+        if (-not $p) { continue }
+        $nm  = [System.IO.Path]::GetFileName($p)
+        $ext = [System.IO.Path]::GetExtension($p).ToLowerInvariant()
+
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+            Write-Log ('Skipping: ' + $nm + '   (not a file)') 'warn'
+            continue
+        }
+        if ($nm.StartsWith('~$', [System.StringComparison]::Ordinal) -or ($okExt -notcontains $ext)) {
+            Write-Log ('Skipping: ' + $nm + '   (not a Word file)') 'warn'
+            continue
+        }
+        $dup = $false
+        foreach ($it in $lst.Items) { if ([string]$it -ieq $p) { $dup = $true } }
+        if (-not $dup) { [void]$lst.Items.Add($p) }
+    }
+    Update-Ui
+}
+
+# =====================================================================================
+#  4. PAGE HELPERS
+# =====================================================================================
+function Release($o) {
+    if ($o) { try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($o) } catch {} }
+}
+
+# ---- Print = B&W: the document is made black and white inside Word, in memory only ----
+#   text      -> automatic color (black), no highlighting
+#   shading   -> removed (characters, paragraphs, table cells); table and paragraph borders -> black
+#   pictures  -> grayscale
+#   shapes    -> fills and lines become gray tones; a shape that contains text loses its fill
+#   Not converted: charts, SmartArt and embedded objects (counted and reported in the log)
+# The document is a temporary copy and is closed without saving, so none of this is ever written back.
+$wdAuto = -16777216    # Word's "automatic" color (shows as black on white)
+
+# Office color value = R + G*256 + B*65536. Returns the gray tone of the same brightness.
+function ConvertTo-GrayRgb([int]$rgb) {
+    $cr = $rgb -band 255
+    $cg = ($rgb -shr 8) -band 255
+    $cb = ($rgb -shr 16) -band 255
+    $y  = [int][Math]::Round(0.299 * $cr + 0.587 * $cg + 0.114 * $cb)
+    return ($y + ($y * 256) + ($y * 65536))
+}
+
+# Runs one step of the conversion. A step that Word refuses (protected content, unusual object) is
+# only counted (unless -Quiet) and never stops the export.
+function Invoke-BwStep([scriptblock]$step, [switch]$Quiet) {
+    try { & $step }
+    catch {
+        if (-not $Quiet) {
+            $UI.BwSkipped = $UI.BwSkipped + 1
+            if (-not $UI.BwError) { $UI.BwError = $_.Exception.Message }
+        }
+    }
+}
+
+function Set-TableBw($t) {
+    Invoke-BwStep { $t.Shading.BackgroundPatternColor = $wdAuto }
+    Invoke-BwStep { $t.Shading.ForegroundPatternColor = $wdAuto }
+    Invoke-BwStep { $t.Shading.Texture = 0 }                          # 0 = no pattern
+    Invoke-BwStep -Quiet { $t.Borders.InsideColor  = $wdAuto }
+    Invoke-BwStep -Quiet { $t.Borders.OutsideColor = $wdAuto }
+    Invoke-BwStep -Quiet { foreach ($n in $t.Tables) { Set-TableBw $n } }   # tables inside tables
+}
+
+function Set-InlineBw($pic) {
+    $type = 0
+    try { $type = [int]$pic.Type } catch {}
+    if ($type -in 3, 4, 7, 8, 9) {                                    # pictures, linked pictures, picture lines / bullets
+        Invoke-BwStep { $pic.PictureFormat.ColorType = 2 }            # 2 = grayscale
+    }
+    elseif ($type -ne 0) {                                            # chart, SmartArt, OLE object, SVG graphic ...
+        $UI.BwLeft = $UI.BwLeft + 1
+    }
+}
+
+function Set-ShapeBw($sh) {
+    $type = 0
+    try { $type = [int]$sh.Type } catch {}
+
+    if ($type -eq 6) {                                                # group: every item of it
+        Invoke-BwStep { foreach ($g in $sh.GroupItems) { Set-ShapeBw $g } }
+        return
+    }
+    if ($type -eq 13 -or $type -eq 11) {                              # picture / linked picture
+        Invoke-BwStep { $sh.PictureFormat.ColorType = 2 }
+        return
+    }
+    if ($type -in 3, 7, 10, 21, 24, 28, 29) {                         # chart, OLE object, diagram, SmartArt, graphic
+        $UI.BwLeft = $UI.BwLeft + 1
+        return
+    }
+
+    # Text inside the shape: black, and no fill behind it so it stays readable
+    $hasText = $false
+    try { $hasText = [bool]$sh.TextFrame.HasText } catch {}
+    if ($hasText) { Invoke-BwStep { $sh.TextFrame.TextRange.Font.Color = $wdAuto } }
+
+    Invoke-BwStep {
+        if ($sh.Fill.Visible) {
+            if ($hasText) { $sh.Fill.Visible = 0 }
+            elseif ([int]$sh.Fill.Type -in 1, 2, 3) {                 # solid, patterned, gradient
+                $sh.Fill.ForeColor.RGB = (ConvertTo-GrayRgb $sh.Fill.ForeColor.RGB)
+                $sh.Fill.BackColor.RGB = (ConvertTo-GrayRgb $sh.Fill.BackColor.RGB)
+            }
+        }
+    }
+    Invoke-BwStep { if ($sh.Line.Visible) { $sh.Line.ForeColor.RGB = (ConvertTo-GrayRgb $sh.Line.ForeColor.RGB) } }
+
+    if ($type -eq 20) {                                               # drawing canvas: its items too
+        Invoke-BwStep { foreach ($g in $sh.CanvasItems) { Set-ShapeBw $g } }
+    }
+}
+
+function Set-RangeBw($r) {
+    Invoke-BwStep { $r.Font.Color = $wdAuto }
+    Invoke-BwStep -Quiet { $r.Font.UnderlineColor = $wdAuto }
+    Invoke-BwStep -Quiet { $r.HighlightColorIndex = 0 }               # 0 = no highlighting
+    Invoke-BwStep { $r.Shading.BackgroundPatternColor = $wdAuto }
+    Invoke-BwStep { $r.Shading.ForegroundPatternColor = $wdAuto }
+    Invoke-BwStep { $r.Shading.Texture = 0 }
+    Invoke-BwStep { $r.ParagraphFormat.Shading.BackgroundPatternColor = $wdAuto }
+    Invoke-BwStep { $r.ParagraphFormat.Shading.ForegroundPatternColor = $wdAuto }
+    Invoke-BwStep { $r.ParagraphFormat.Shading.Texture = 0 }
+    Invoke-BwStep -Quiet { $r.ParagraphFormat.Borders.OutsideColor = $wdAuto }
+
+    foreach ($t in $r.Tables) { Set-TableBw $t }
+    foreach ($pic in $r.InlineShapes) { Set-InlineBw $pic }
+}
+
+function Set-DocBlackWhite($doc) {
+    $UI.BwSkipped = 0
+    $UI.BwLeft    = 0
+    $UI.BwError   = ''
+
+    # The formatting changes must not be recorded as tracked changes
+    Invoke-BwStep -Quiet { $doc.TrackRevisions = $false }
+
+    # Every text area: main text, headers and footers, footnotes, text boxes ...
+    foreach ($story in $doc.StoryRanges) {
+        $r = $story
+        while ($r) {
+            Set-RangeBw $r
+            $r = $r.NextStoryRange
+        }
+    }
+
+    # Floating shapes and pictures: in the main text, then in the headers / footers
+    foreach ($sh in $doc.Shapes) { Set-ShapeBw $sh }
+    Invoke-BwStep -Quiet { foreach ($sh in $doc.Sections.Item(1).Headers.Item(1).Shapes) { Set-ShapeBw $sh } }
+
+    # Page color (it is only printed when "print background colors" is switched on in Word)
+    Invoke-BwStep -Quiet { $doc.Background.Fill.Visible = 0 }
+}
+
+# Understands: 5   2-4   9-3   3-   (full-width digits / dashes too). Empty = whole document.
+#   3-  means "page 3 to the end".   9-3 works like 3-9.
+# $count = number of pages of the file (0 = not known yet, then only the format is checked)
+# Returns Whole / From / To / Clamped (To was cut down to the last page) / Error (text, empty = fine)
+function Resolve-Pages([string]$text, [int]$count) {
+    $r = [pscustomobject]@{ Whole = $false; From = 0; To = 0; Error = ''; Clamped = $false }
+
+    $t = $text.Normalize($nf)
+    $t = $t -replace '[\u2010-\u2015\u2212\u30FC\u301C~]', '-'
+    $t = $t -replace '\s', ''
+    if ($t -eq '') { $r.Whole = $true; return $r }
+
+    $a = 0
+    $b = 0
+    if ($t -match '^([0-9]{1,6})$') {
+        $a = [int]$Matches[1]
+        $b = $a
+    }
+    elseif ($t -match '^([0-9]{1,6})-([0-9]{1,6})$') {
+        $x = [int]$Matches[1]
+        $y = [int]$Matches[2]
+        $a = [Math]::Min($x, $y)
+        $b = [Math]::Max($x, $y)
+    }
+    elseif ($t -match '^([0-9]{1,6})-$') {
+        $a = [int]$Matches[1]
+        $b = $a
+        if ($count -gt 0) { $b = $count }
+    }
+    else {
+        $r.Error = 'Type a page number (5) or a range (2-4).'
+        return $r
+    }
+
+    if ($a -lt 1) { $r.Error = 'Pages start at 1.'; return $r }
+    if ($count -gt 0) {
+        if ($a -gt $count) { $r.Error = ('This file has only {0} page(s).' -f $count); return $r }
+        if ($b -gt $count) { $b = $count; $r.Clamped = $true }
+    }
+    $r.From = $a
+    $r.To   = $b
+    return $r
+}
+
+# "Pick the pages" window for one file. Returns @{ Skip; From; To }  (From = 0 means whole document)
+function Show-PagePicker([string]$fileName, [int]$pageCount) {
+    $dlg = New-DarkForm 'Choose pages' 480 232
+
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Location    = Pt 14 12
+    $lbl.Size        = Sz 452 20
+    $lbl.Text        = $fileName
+    $lbl.UseMnemonic = $false
+    $dlg.Controls.Add($lbl)
+
+    $info = New-Object System.Windows.Forms.Label
+    $info.Location  = Pt 14 36
+    $info.Size      = Sz 452 104
+    $info.ForeColor = $Pal.Muted
+    $info.Text      = (('This file has {0} page(s).' -f $pageCount) + "`r`n`r`n" +
+                       '   5     2-4     3-     (9-3 works like 3-9, 3- = page 3 to the end)' + "`r`n`r`n" +
+                       'Leave empty = whole document.')
+    $dlg.Controls.Add($info)
+
+    $txt = New-Object System.Windows.Forms.TextBox
+    $txt.Location    = Pt 14 146
+    $txt.Size        = Sz 452 24
+    $txt.BorderStyle = 'FixedSingle'
+    $txt.BackColor   = $Pal.Field
+    $txt.ForeColor   = $Pal.Text
+    $dlg.Controls.Add($txt)
+
+    $btnOk   = New-DarkButton 'Export'    280 188 90 30 $true
+    $btnSkip = New-DarkButton 'Skip file' 376 188 90 30
+    $btnSkip.DialogResult = [System.Windows.Forms.DialogResult]::Ignore
+    $dlg.Controls.Add($btnOk)
+    $dlg.Controls.Add($btnSkip)
+    $dlg.AcceptButton = $btnOk
+    $dlg.CancelButton = $btnSkip
+
+    $btnOk.Add_Click({
+        $chk = Resolve-Pages $txt.Text $pageCount
+        if ($chk.Error) {
+            [void][System.Windows.Forms.MessageBox]::Show($dlg, $chk.Error, 'Word to PDF', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+        }
+        else {
+            $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        }
+    }.GetNewClosure())
+
+    $answer = $dlg.ShowDialog($form)
+
+    $result = @{ Skip = $false; From = 0; To = 0 }
+    if ($answer -ne [System.Windows.Forms.DialogResult]::OK) {
+        $result.Skip = $true
+    }
+    else {
+        $r = Resolve-Pages $txt.Text $pageCount
+        if (-not $r.Whole) {
+            $result.From = $r.From
+            $result.To   = $r.To
+        }
+    }
+    $dlg.Dispose()
+    return $result
+}
+
+# "Same pages for every file": ask once, the answer is kept in $UI.Shared. Returns $false when cancelled
+function Read-SharedChoice {
+    $dlg = New-DarkForm 'Same pages for every file' 480 208
+
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Location = Pt 14 12
+    $lbl.Size     = Sz 452 104
+    $lbl.Text     = ('Type the pages to export. The choice is applied to each file separately.' + "`r`n`r`n" +
+                     '   5     2-4     3-     (9-3 works like 3-9, 3- = page 3 to the end)' + "`r`n`r`n" +
+                     'Leave empty = whole document for every file.')
+    $dlg.Controls.Add($lbl)
+
+    $txt = New-Object System.Windows.Forms.TextBox
+    $txt.Location    = Pt 14 122
+    $txt.Size        = Sz 452 24
+    $txt.BorderStyle = 'FixedSingle'
+    $txt.BackColor   = $Pal.Field
+    $txt.ForeColor   = $Pal.Text
+    $dlg.Controls.Add($txt)
+
+    $btnOk     = New-DarkButton 'OK'     280 164 90 30 $true
+    $btnCancel = New-DarkButton 'Cancel' 376 164 90 30
+    $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.Controls.Add($btnOk)
+    $dlg.Controls.Add($btnCancel)
+    $dlg.AcceptButton = $btnOk
+    $dlg.CancelButton = $btnCancel
+
+    $btnOk.Add_Click({
+        $chk = Resolve-Pages $txt.Text 0
+        if ($chk.Error) {
+            [void][System.Windows.Forms.MessageBox]::Show($dlg, $chk.Error, 'Word to PDF', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+        }
+        else {
+            $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        }
+    }.GetNewClosure())
+
+    $answer = $dlg.ShowDialog($form)
+    $go = ($answer -eq [System.Windows.Forms.DialogResult]::OK)
+    if ($go -and -not [string]::IsNullOrWhiteSpace($txt.Text)) { $UI.Shared = $txt.Text }
+    $dlg.Dispose()
+    return $go
+}
+
+# =====================================================================================
+#  5. CONVERT ONE FILE
+#     Fills $res.Status (OK / SKIP / FAIL) and $res.Text. Errors are thrown to the caller.
+# =====================================================================================
+function Convert-One($word, $job, $res) {
+    $src = $job.Src
+    $pdf = $job.Pdf
+    $doc = $null
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('wtp_' + [guid]::NewGuid().ToString('N') + [System.IO.Path]::GetExtension($src))
+
+    try {
+        Write-Log 'Opening document, please wait...'
+
+        # Work on a temporary copy (plain ASCII name), so it does not matter if the original is open in Word
+        Copy-Item -LiteralPath $src -Destination $tmp -Force
+        (Get-Item -LiteralPath $tmp).IsReadOnly = $false
+
+        # Open(file, no conversion dialog, read-only, not added to the recent files list)
+        $doc       = $word.Documents.Open($tmp, $false, $true, $false)
+        $pageCount = [int]$doc.ComputeStatistics(2)    # 2 = number of pages
+
+        # ---- Which pages? (0 = whole document) ----
+        $from = 0
+        $to   = 0
+        $note = ''
+        switch (Get-Code 'Pages') {
+            'ASK' {
+                $c = Show-PagePicker $job.Name $pageCount
+                if ($c.Skip) { $res.Status = 'SKIP'; $res.Text = 'skipped by you'; return }
+                $from = $c.From
+                $to   = $c.To
+            }
+            'SAME' {
+                if ($UI.Shared) {
+                    $r = Resolve-Pages $UI.Shared $pageCount
+                    if ($r.Error) {
+                        $res.Status = 'SKIP'
+                        $res.Text   = $r.Error
+                        return
+                    }
+                    if ($r.Clamped) {
+                        Write-Log ('This file has only {0} page(s): exporting up to page {0}.' -f $pageCount) 'warn'
+                    }
+                    $from = $r.From
+                    $to   = $r.To
+                }
+            }
+        }
+
+        # ---- Page setup (empty = same as manual Export: leave the file's own settings alone) ----
+        $vals = Get-PageSetupValues
+        if ($vals.Count -eq 0) {
+            Write-Log 'Page setup: kept as saved in the file (same as manual Export)'
+        }
+        else {
+            Write-Log ('Page setup: ' + (Get-PageSetupText))
+            # Paper size first, then orientation, then margins etc. (changing the orientation turns the margins too)
+            $keys = @($vals.Keys | Sort-Object { switch ($_) { 'PaperSize' { 0 } 'Orientation' { 1 } default { 2 } } })
+            $secCount = [int]$doc.Sections.Count
+            for ($s = 1; $s -le $secCount; $s++) {
+                $ps = $doc.Sections.Item($s).PageSetup
+                foreach ($k in $keys) { $ps.$k = $vals[$k] }
+                Release $ps
+                $ps = $null
+            }
+        }
+
+        # ---- Markup (only in Custom mode, otherwise the document content only, like manual Export) ----
+        $item = 0                                       # 0 = document only
+        if ((Get-Code 'Mode') -eq 'CUSTOM' -and (Get-Code 'Markup') -eq 'MARKUP') {
+            $item = 7                                   # 7 = document with markup
+            Write-Log 'Including comments and tracked changes (markup)'
+        }
+
+        # ---- Print = B&W: make the document black and white in memory (nothing is saved) ----
+        if ((Get-Code 'Color') -eq 'BW') {
+            Write-Log 'Making the document black and white (in memory only, nothing is saved)...'
+            Set-DocBlackWhite $doc
+            if ($UI.BwSkipped -gt 0) {
+                Write-Log ('{0} formatting step(s) could not be applied (protected content?): {1}' -f $UI.BwSkipped, $UI.BwError) 'warn'
+            }
+            if ($UI.BwLeft -gt 0) {
+                Write-Log ('{0} chart / SmartArt / embedded object(s) cannot be converted and stay in color.' -f $UI.BwLeft) 'warn'
+            }
+            if ($item -eq 7) { Write-Log 'Markup colors (comments, tracked changes) stay in color.' 'warn' }
+        }
+
+        # ---- Export ----
+        # Arguments: file, PDF (17), do not open afterwards, optimise for print (0),
+        #            range (0 = whole document, 3 = from page ... to page ...), from, to,
+        #            item (0 = document only, 7 = with markup), include document properties, keep IRM,
+        #            no bookmarks (0), document structure tags, bitmap missing fonts, not PDF/A
+        # These are the same defaults as the manual Save As PDF dialog
+        if ($from -gt 0) {
+            $range  = 3
+            $exFrom = $from
+            $exTo   = $to
+            Write-Log ('Exporting pages {0}-{1} of {2}...' -f $from, $to, $pageCount)
+            $note = '   (pages {0}-{1} of {2})' -f $from, $to, $pageCount
+        }
+        else {
+            $range  = 0
+            $exFrom = 1
+            $exTo   = 1
+            Write-Log 'Exporting whole document...'
+        }
+        $doc.ExportAsFixedFormat($pdf, 17, $false, 0, $range, $exFrom, $exTo, $item, $true, $true, 0, $true, $true, $false)
+
+        Write-Log ('PDF exported to: ' + $pdf) 'ok'
+        $res.Status = 'OK'
+        $res.Text   = $job.Name + '   ->   ' + [System.IO.Path]::GetFileName($pdf) + $note
+    }
+    finally {
+        # Close this document and release its handles
+        $ps = $null
+        if ($doc) { try { $doc.Close(0) } catch {} }    # 0 = do not save
+        Release $doc
+        $doc = $null
+        [GC]::Collect()
+        [GC]::WaitForPendingFinalizers()
+        [GC]::Collect()
+
+        # Remove the temporary copy (retry briefly in case Word is still releasing it)
+        for ($i = 0; $i -lt 10; $i++) {
+            if (-not (Test-Path -LiteralPath $tmp)) { break }
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $tmp) { Start-Sleep -Milliseconds 300 }
+        }
+    }
+}
+
+# =====================================================================================
+#  6. CONVERT ALL FILES IN THE LIST  (runs when "Convert to PDF" is pressed)
+# =====================================================================================
+function Start-Convert {
+    if ($UI.Busy) { return }
+    $paths = @($lst.Items | ForEach-Object { [string]$_ })
+    if ($paths.Count -eq 0) { Show-Msg 'Add at least one Word file first.'; return }
+
+    $UI.Busy   = $true
+    $UI.Shared = $null
+    Update-Ui
+
+    $okList   = New-Object 'System.Collections.Generic.List[string]'
+    $failList = New-Object 'System.Collections.Generic.List[string]'
+    $skipList = New-Object 'System.Collections.Generic.List[string]'
+    $word     = $null
+
+    try {
+        # ---- Build the job list (PDF goes next to each Word file) ----
+        $todo    = New-Object 'System.Collections.Generic.List[object]'
+        $usedPdf = @{}
+        foreach ($p in $paths) {
+            $nm  = [System.IO.Path]::GetFileName($p)
+            $ext = [System.IO.Path]::GetExtension($p).ToLowerInvariant()
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+                $skipList.Add($nm + '   (file no longer exists)')
+                continue
+            }
+            # Same PDF name already used in this run (e.g. Report.docx and Report.doc): add the extension to the name
+            $pdf = [System.IO.Path]::ChangeExtension($p, '.pdf')
+            if ($usedPdf.ContainsKey($pdf.ToLowerInvariant())) {
+                $pdf = Join-Path ([System.IO.Path]::GetDirectoryName($p)) ([System.IO.Path]::GetFileNameWithoutExtension($p) + '_' + $ext.TrimStart('.') + '.pdf')
+            }
+            $usedPdf[$pdf.ToLowerInvariant()] = $true
+            $todo.Add([pscustomobject]@{ Src = $p; Pdf = $pdf; Name = $nm })
+        }
+
+        if ($todo.Count -eq 0) {
+            Write-Log 'Nothing to convert.' 'warn'
+            return
+        }
+
+        if ((Get-Code 'Pages') -eq 'SAME') {
+            if (-not (Read-SharedChoice)) { Write-Log 'Cancelled.' 'warn'; return }
+        }
+
+        Set-Progress 0 $todo.Count
+
+        try {
+            Write-Log 'Starting Word...'
+
+            # Separate, hidden Word instance
+            $word = New-Object -ComObject Word.Application
+            $word.Visible            = $false
+            $word.DisplayAlerts      = 0     # 0 = no alerts, no questions
+            $word.AutomationSecurity = 3     # 3 = macros disabled silently, no security prompts
+
+            $pos = 0
+            foreach ($job in $todo) {
+                $pos++
+                Write-Log ''
+                Write-Log ('[{0}/{1}]  {2}' -f $pos, $todo.Count, $job.Name) 'head'
+
+                $res = @{ Status = 'FAIL'; Text = '' }
+                try {
+                    Convert-One $word $job $res
+                }
+                catch {
+                    $msg = $_.Exception.Message
+                    Write-Log ('ERROR: ' + $msg) 'err'
+                    $res.Status = 'FAIL'
+                    $res.Text   = $msg
+                }
+
+                if ($res.Status -eq 'OK')        { $okList.Add($res.Text) }
+                elseif ($res.Status -eq 'SKIP')  { Write-Log 'Skipped.' 'warn'; $skipList.Add($job.Name + '   (' + $res.Text + ')') }
+                else                             { $failList.Add($job.Name + '   (' + $res.Text + ')') }
+
+                Set-Progress $pos $todo.Count
+            }
+        }
+        catch {
+            Write-Log ('ERROR: ' + $_.Exception.Message) 'err'
+            Write-Log '(Is Microsoft Word installed on this PC?)' 'err'
+            $failList.Add('Word   (' + $_.Exception.Message + ')')
+        }
+        finally {
+            # Quit Word and release the handle
+            if ($word) { try { $word.Quit(0) } catch {} }
+            Release $word
+            $word = $null
+            [GC]::Collect()
+            [GC]::WaitForPendingFinalizers()
+            [GC]::Collect()
+        }
+
+        # ---- Summary ----
+        Write-Log ''
+        Write-Log ('Done:  {0} exported,  {1} failed,  {2} skipped' -f $okList.Count, $failList.Count, $skipList.Count) 'head'
+        foreach ($m in $okList)   { Write-Log ('  OK       ' + $m) 'ok' }
+        foreach ($m in $failList) { Write-Log ('  FAILED   ' + $m) 'err' }
+        foreach ($m in $skipList) { Write-Log ('  SKIPPED  ' + $m) 'warn' }
+        if ($failList.Count -gt 0) {
+            Write-Log '(If a failure is a paper-size error: Word needs a printer driver, e.g. Microsoft Print to PDF, to be installed.)' 'warn'
+        }
+        Write-Log ''
+    }
+    catch {
+        Write-Log ('ERROR: ' + $_.Exception.Message) 'err'
+        $failList.Add('(' + $_.Exception.Message + ')')
+    }
+    finally {
+        $UI.Busy = $false
+        Update-Ui
+    }
+
+    # Quick mode closes the window by itself when everything went fine
+    if ($Quiet -and $failList.Count -eq 0 -and $skipList.Count -eq 0) { $form.Close() }
+}
+
+# =====================================================================================
+#  7. BUILD AND SHOW THE WINDOW
+#     Layout is done with docking and auto-sizing panels, so it follows the font and
+#     the Windows display scaling instead of fixed pixel positions.
+# =====================================================================================
+try {
+    Set-Console $false
+
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text          = 'Word to PDF'
+    $form.AutoScaleMode = 'None'
+    $form.Font          = $UIFont
+    $form.BackColor     = $Pal.Bg
+    $form.ForeColor     = $Pal.Text
+    $form.StartPosition = 'CenterScreen'
+    $form.ClientSize    = Sz 600 540
+    $form.MinimumSize   = Sz 560 480
+    $form.Padding       = New-Object System.Windows.Forms.Padding((Px 14))
+    $form.AllowDrop     = $true
+    $form.Add_HandleCreated({ Set-DarkTitle $this })
+
+    $tip = New-Object System.Windows.Forms.ToolTip
+
+    # ---- Log (fills the space that is left) ----
+    $logWrap = New-Object System.Windows.Forms.Panel
+    $logWrap.Dock      = 'Fill'
+    $logWrap.BackColor = $Pal.Field
+    $logWrap.Padding   = New-Object System.Windows.Forms.Padding((Px 10), (Px 8), (Px 6), (Px 8))
+
+    $log = New-Object System.Windows.Forms.RichTextBox
+    $log.Dock          = 'Fill'
+    $log.BorderStyle   = 'None'
+    $log.BackColor     = $Pal.Field
+    $log.ForeColor     = $Pal.Text
+    $log.Font          = $MonoFont
+    $log.ReadOnly      = $true
+    $log.ScrollBars    = 'Vertical'
+    $log.HideSelection = $false
+    $log.TabStop       = $false
+    $log.Add_HandleCreated({ Set-DarkScroll $this })
+    $logWrap.Controls.Add($log)
+
+    # ---- Bottom bar: the one main button ----
+    $bottom = New-Object System.Windows.Forms.FlowLayoutPanel
+    $bottom.Dock          = 'Bottom'
+    $bottom.FlowDirection = 'RightToLeft'
+    $bottom.WrapContents  = $false
+    $bottom.AutoSize      = $true
+    $bottom.AutoSizeMode  = 'GrowAndShrink'
+    $bottom.Padding       = New-Object System.Windows.Forms.Padding(0, (Px 10), 0, 0)
+
+    $btnGo = New-Object System.Windows.Forms.Button
+    $btnGo.Text      = 'Convert to PDF'
+    $btnGo.Size      = New-Object System.Drawing.Size(((Get-TextWidth 'Convert to PDF') + (Px 32)), (Px 28))
+    $btnGo.Margin    = New-Object System.Windows.Forms.Padding(0)
+    $btnGo.FlatStyle = 'Flat'
+    $btnGo.FlatAppearance.BorderSize = 0
+    $btnGo.FlatAppearance.MouseOverBackColor = $Pal.AccentHi
+    $btnGo.UseVisualStyleBackColor = $false
+    $btnGo.BackColor = $Pal.Accent
+    $btnGo.ForeColor = [System.Drawing.Color]::White
+    $bottom.Controls.Add($btnGo)
+
+    # ---- Thin progress line ----
+    $progWrap = New-Object System.Windows.Forms.Panel
+    $progWrap.Dock    = 'Top'
+    $progWrap.Height  = Px 14
+    $progWrap.Padding = New-Object System.Windows.Forms.Padding(0, (Px 5), 0, (Px 6))
+
+    $barBack = New-Object System.Windows.Forms.Panel
+    $barBack.Dock      = 'Fill'
+    $barBack.BackColor = $Pal.Btn
+    $barFill = New-Object System.Windows.Forms.Panel
+    $barFill.Dock      = 'Left'
+    $barFill.Width     = 0
+    $barFill.BackColor = $Pal.Accent
+    $barBack.Controls.Add($barFill)
+    $progWrap.Controls.Add($barBack)
+
+    # ---- Settings: one row per option (generated from the SETTINGS TABLE) ----
+    $setPanel = New-Object System.Windows.Forms.FlowLayoutPanel
+    $setPanel.Dock          = 'Top'
+    $setPanel.FlowDirection = 'TopDown'
+    $setPanel.WrapContents  = $false
+    $setPanel.AutoSize      = $true
+    $setPanel.AutoSizeMode  = 'GrowAndShrink'
+    $setPanel.Padding       = New-Object System.Windows.Forms.Padding(0, 0, 0, (Px 4))
+
+    $labW = 0
+    foreach ($o in $Options) { $labW = [Math]::Max($labW, (Get-TextWidth $o.Label)) }
+    $labW += (Px 14)
+
+    $Ctl = @{}
+    foreach ($o in $Options) {
+        $row = New-Object System.Windows.Forms.FlowLayoutPanel
+        $row.FlowDirection = 'LeftToRight'
+        $row.WrapContents  = $false
+        $row.AutoSize      = $true
+        $row.AutoSizeMode  = 'GrowAndShrink'
+        $row.Margin        = New-Object System.Windows.Forms.Padding(0)
+        $row.Padding       = New-Object System.Windows.Forms.Padding(0)
+
+        $lab = New-Object System.Windows.Forms.Label
+        $lab.Text      = $o.Label
+        $lab.AutoSize  = $false
+        $lab.Size      = New-Object System.Drawing.Size($labW, (Px 24))
+        $lab.Margin    = New-Object System.Windows.Forms.Padding(0, (Px 2), 0, (Px 2))
+        $lab.TextAlign = 'MiddleLeft'
+        $lab.ForeColor = $Pal.Muted
+        $row.Controls.Add($lab)
+
+        $btns = @()
+        for ($k = 0; $k -lt $o.Items.Count; $k++) {
+            $it = $o.Items[$k]
+            $rb = New-Object System.Windows.Forms.RadioButton
+            $rb.Appearance = 'Button'
+            $rb.FlatStyle  = 'Flat'
+            $rb.FlatAppearance.BorderSize         = 0
+            $rb.FlatAppearance.CheckedBackColor   = $Pal.Accent
+            $rb.FlatAppearance.MouseOverBackColor = $Pal.BtnHover
+            $rb.UseVisualStyleBackColor = $false
+            $rb.BackColor  = $Pal.Btn
+            $rb.AutoSize   = $false
+            $rb.UseMnemonic = $false
+            $rb.Text       = [string]$it.S
+            $rb.Size       = New-Object System.Drawing.Size(((Get-TextWidth ([string]$it.S)) + (Px 18)), (Px 24))
+            $rb.Margin     = New-Object System.Windows.Forms.Padding(0, (Px 2), (Px 4), (Px 2))
+            $rb.TextAlign  = 'MiddleCenter'
+            $rb.TabStop    = $false
+            $rb.Tag        = @{ Id = $o.Id; Idx = $k }
+            [void]$tip.SetToolTip($rb, [string]$it.T)
+            $row.Controls.Add($rb)
+            $btns += $rb
+        }
+        # Tick the starting choice after all buttons are in the row, then start listening for clicks
+        foreach ($rb in $btns) {
+            $on = ($rb.Tag.Idx -eq $Cfg[$o.Id])
+            $rb.Checked = $on
+            if ($on) { $rb.ForeColor = [System.Drawing.Color]::White } else { $rb.ForeColor = $Pal.BtnText }
+        }
+        foreach ($rb in $btns) {
+            $rb.Add_CheckedChanged({
+                if ($this.Checked) {
+                    $this.ForeColor = [System.Drawing.Color]::White
+                    $Cfg[[string]$this.Tag.Id] = [int]$this.Tag.Idx
+                    Update-Ui
+                }
+                else {
+                    $this.ForeColor = $Pal.BtnText
+                }
+            })
+        }
+
+        $setPanel.Controls.Add($row)
+        $Ctl[$o.Id] = @{ Row = $row; Buttons = $btns }
+    }
+
+    # ---- Files: header with small text buttons, then the list ----
+    $filesPanel = New-Object System.Windows.Forms.Panel
+    $filesPanel.Dock    = 'Top'
+    $filesPanel.Height  = Px 104
+    $filesPanel.Padding = New-Object System.Windows.Forms.Padding(0, 0, 0, (Px 10))
+
+    $listWrap = New-Object System.Windows.Forms.Panel
+    $listWrap.Dock      = 'Fill'
+    $listWrap.BackColor = $Pal.Field
+    $listWrap.Padding   = New-Object System.Windows.Forms.Padding((Px 10), (Px 6), (Px 6), (Px 6))
+
+    $lst = New-Object System.Windows.Forms.ListBox
+    $lst.Dock                = 'Fill'
+    $lst.BorderStyle         = 'None'
+    $lst.BackColor           = $Pal.Field
+    $lst.ForeColor           = $Pal.Text
+    $lst.IntegralHeight      = $false
+    $lst.SelectionMode       = 'MultiExtended'
+    $lst.HorizontalScrollBar = $true
+    $lst.AllowDrop           = $true
+    $lst.Add_HandleCreated({ Set-DarkScroll $this })
+    $listWrap.Controls.Add($lst)
+
+    $header = New-Object System.Windows.Forms.Panel
+    $header.Dock   = 'Top'
+    $header.Height = Px 24
+
+    $lblFiles = New-Object System.Windows.Forms.Label
+    $lblFiles.Dock      = 'Fill'
+    $lblFiles.TextAlign = 'MiddleLeft'
+    $lblFiles.ForeColor = $Pal.Muted
+
+    $linkBar = New-Object System.Windows.Forms.FlowLayoutPanel
+    $linkBar.Dock          = 'Right'
+    $linkBar.FlowDirection = 'RightToLeft'
+    $linkBar.WrapContents  = $false
+    $linkBar.AutoSize      = $true
+    $linkBar.AutoSizeMode  = 'GrowAndShrink'
+
+    function New-LinkButton([string]$text) {
+        $b = New-Object System.Windows.Forms.Button
+        $b.Text      = $text
+        $b.Size      = New-Object System.Drawing.Size(((Get-TextWidth $text) + (Px 16)), (Px 22))
+        $b.Margin    = New-Object System.Windows.Forms.Padding(0)
+        $b.FlatStyle = 'Flat'
+        $b.FlatAppearance.BorderSize = 0
+        $b.FlatAppearance.MouseOverBackColor = $Pal.BtnHover
+        $b.UseVisualStyleBackColor = $false
+        $b.BackColor = $Pal.Bg
+        $b.ForeColor = $Pal.Text
+        $b.TabStop   = $false
+        return $b
+    }
+    $btnClear  = New-LinkButton 'Clear'
+    $btnRemove = New-LinkButton 'Remove'
+    $btnAdd    = New-LinkButton '+ Add'
+    foreach ($b in @($btnClear, $btnRemove, $btnAdd)) { $linkBar.Controls.Add($b) }
+
+    $header.Controls.Add($lblFiles)
+    $header.Controls.Add($linkBar)
+    $filesPanel.Controls.Add($listWrap)
+    $filesPanel.Controls.Add($header)
+
+    # ---- Put everything on the window (Fill first, the last Top added ends up highest) ----
+    $form.Controls.Add($logWrap)
+    $form.Controls.Add($bottom)
+    $form.Controls.Add($progWrap)
+    $form.Controls.Add($setPanel)
+    $form.Controls.Add($filesPanel)
+
+    # ---- Events ----
+    $onEnter = { if ($_.Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) { $_.Effect = [System.Windows.Forms.DragDropEffects]::Copy } }
+    $onDrop  = { Add-Files ($_.Data.GetData([System.Windows.Forms.DataFormats]::FileDrop)) }
+    $form.Add_DragEnter($onEnter)
+    $form.Add_DragDrop($onDrop)
+    $lst.Add_DragEnter($onEnter)
+    $lst.Add_DragDrop($onDrop)
+
+    $btnAdd.Add_Click({
+        $dlg = New-Object System.Windows.Forms.OpenFileDialog
+        $dlg.Title       = 'Choose Word files'
+        $dlg.Multiselect = $true
+        $dlg.Filter      = 'Word files|*.doc;*.docx;*.docm;*.dot;*.dotx;*.dotm;*.rtf;*.odt|All files|*.*'
+        if ($dlg.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) { Add-Files $dlg.FileNames }
+        $dlg.Dispose()
+    })
+    $btnRemove.Add_Click({
+        $sel = @($lst.SelectedItems | ForEach-Object { $_ })
+        foreach ($s in $sel) { $lst.Items.Remove($s) }
+        Update-Ui
+    })
+    $btnClear.Add_Click({ $lst.Items.Clear(); Update-Ui })
+    $btnGo.Add_Click({ Start-Convert })
+
+    $form.Add_FormClosing({
+        if ($UI.Busy) {
+            $_.Cancel = $true
+            Show-Msg 'A conversion is still running. Please wait until it has finished.'
+        }
+    })
+
+    $form.Add_Shown({
+        $form.Activate()
+        if ($Quiet -and $lst.Items.Count -gt 0) { Start-Convert }
+    })
+
+    # ---- Start-up: quick-mode fallback, dropped files, first screen state ----
+    if ($Quiet -and ((Get-Code 'Pages') -in @('ASK', 'SAME'))) {
+        # Quick mode cannot ask for pages, so those two choices fall back to the whole document
+        $Ctl['Pages'].Buttons[0].Checked = $true
+        Write-Log 'Quick mode cannot ask for pages: using the whole document.' 'warn'
+    }
+    if ($Quiet) { Write-Log 'QUICK MODE: converting with the default settings, no questions.' 'head' }
+
+    $initial = @()
+    for ($f = 1; $f -le [int]$env:WD_COUNT; $f++) { $initial += [Environment]::GetEnvironmentVariable("WD_FILE_$f") }
+    Update-Ui
+    Add-Files $initial
+
+    [void]$form.ShowDialog()
+}
+catch {
+    Set-Console $true
+    [void][System.Windows.Forms.MessageBox]::Show('Word to PDF stopped with an error:' + "`r`n`r`n" + $_.Exception.Message, 'Word to PDF', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+    exit 1
+}
