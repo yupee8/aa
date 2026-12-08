@@ -1,13 +1,24 @@
 var actions = [
 
 
-{ name: "insDesign", run: function () {
+{ name: "insCover", group: "cover", run: function () {
     var f = this.path.replace(/\.pdf$/i, "") + "_DESIGN_1.pdf";
     try { this.insertPages({ nPage: -1, cPath: f }); }
     catch (e) { app.alert("Cannot insert:\n" + f); }
 }},
 
-{ name: "insDesignbm", group: "designpages", run: function () {
+{ name: "repCover", group: "cover", run: function () {
+    var f = this.path.replace(/\.pdf$/i, "") + "_DESIGN_1.pdf", d, n;
+    try {
+        d = app.openDoc({ cPath: f, bHidden: true });
+        n = d.numPages;
+        d.closeDoc(true);
+        this.replacePages({ nPage: 0, cPath: f, nStart: 0, nEnd: n - 1 });
+    } catch (e) { app.alert("Cannot replace:\n" + f); }
+}},
+
+
+{ name: "insCoverWbm", group: "cover", run: function () {
     var f = this.path.replace(/\.pdf$/i, "") + "_DESIGN_1.pdf", r = this.bookmarkRoot;
     try { this.insertPages({ nPage: -1, cPath: f }); }
     catch (e) { app.alert("Cannot insert:\n" + f); return; }
@@ -194,76 +205,29 @@ var actions = [
     }
 }},
 
-{ name: "cyan", run: function () {
+{ name: "txtBox", run: function () {
     for (var i = 0; i < selectedAnnots.length; i++) {
         var p = selectedAnnots[i];
         p.author = "U355691";
-        p.subject = "cyan";
-        p.strokeColor = ["RGB", 0, 1, 1];
-        p.fillColor = ["RGB", 0, 1, 1];
-        p.opacity = 0.30499267578125;
-        p.width = 0;
+        p.subject = "Text Box";
+        p.strokeColor = ["RGB", 1, 0, 0];
+        p.fillColor = ["RGB", 1, 1, 0.666656494140625];
+        p.opacity = 1;
+        p.width = 0.5;
         p.borderEffectStyle = "S";
-        //p.richContents = p.richContents.map(function (r) {
-            //r.textSize = 12;
-            //r.textColor = color.red;
-            //return r;
-        //});
-    }
-}},
+        p.alignment = 0;                 // annotation: 0 = left, 1 = center, 2 = right
 
-{ name: "green", run: function () {
-    for (var i = 0; i < selectedAnnots.length; i++) {
-        var p = selectedAnnots[i];
-        p.author = "U355691";
-        p.subject = "green";
-        p.strokeColor = ["RGB", 0, 1, 0];
-        p.fillColor = ["RGB", 0, 1, 0];
-        p.opacity = 0.30499267578125;
-        p.width = 0;
-        p.borderEffectStyle = "S";
-        //p.richContents = p.richContents.map(function (r) {
-            //r.textSize = 12;
-            //r.textColor = color.red;
-            //return r;
-        //});
-    }
-}},
-
-
-{ name: "blue", run: function () {
-    for (var i = 0; i < selectedAnnots.length; i++) {
-        var p = selectedAnnots[i];
-        p.author = "U355691";
-        p.subject = "blue";
-        p.strokeColor = ["RGB", 0, 0, 1];
-        p.fillColor = ["RGB", 0, 0, 1];
-        p.opacity = 0.30499267578125;
-        p.width = 0;
-        p.borderEffectStyle = "S";
-        //p.richContents = p.richContents.map(function (r) {
-            //r.textSize = 12;
-            //r.textColor = color.red;
-            //return r;
-        //});
-    }
-}},
-
-{ name: "yellow", run: function () {
-    for (var i = 0; i < selectedAnnots.length; i++) {
-        var p = selectedAnnots[i];
-        p.author = "U355691";
-        p.subject = "yellow";
-        p.strokeColor = ["RGB", 1, 1, 0];
-        p.fillColor = ["RGB", 1, 1, 0];
-        p.opacity = 0.30499267578125;
-        p.width = 0;
-        p.borderEffectStyle = "S";
-        //p.richContents = p.richContents.map(function (r) {
-            //r.textSize = 12;
-            //r.textColor = color.red;
-            //return r;
-        //});
+        p.richContents = p.richContents.map(function (r) {
+            r.textSize = 8;
+            r.textColor = color.red;
+            r.fontFamily = ["Arial Narrow"];      // span font
+            r.fontWeight = 400;          // 400 = normal, 700 = bold
+            r.fontStyle = "normal";      // "normal" or "italic"
+            r.underline = false;
+            r.strikethrough = false;
+            r.alignment = "left";        // span: "left", "center", or "right"
+            return r;
+        });
     }
 }},
 
@@ -285,7 +249,83 @@ var actions = [
     }
 }},
 
-{ name: "inv", run: function () {
+
+{ name: "cyan", group: "color", run: function () {
+    for (var i = 0; i < selectedAnnots.length; i++) {
+        var p = selectedAnnots[i];
+        p.author = "U355691";
+        p.subject = "cyan";
+        p.strokeColor = ["RGB", 0, 1, 1];
+        p.fillColor = ["RGB", 0, 1, 1];
+        p.opacity = 0.30499267578125;
+        p.width = 0;
+        p.borderEffectStyle = "S";
+        //p.richContents = p.richContents.map(function (r) {
+            //r.textSize = 12;
+            //r.textColor = color.red;
+            //return r;
+        //});
+    }
+}},
+
+{ name: "green", group: "color", run: function () {
+    for (var i = 0; i < selectedAnnots.length; i++) {
+        var p = selectedAnnots[i];
+        p.author = "U355691";
+        p.subject = "green";
+        p.strokeColor = ["RGB", 0, 1, 0];
+        p.fillColor = ["RGB", 0, 1, 0];
+        p.opacity = 0.30499267578125;
+        p.width = 0;
+        p.borderEffectStyle = "S";
+        //p.richContents = p.richContents.map(function (r) {
+            //r.textSize = 12;
+            //r.textColor = color.red;
+            //return r;
+        //});
+    }
+}},
+
+
+{ name: "blue", group: "color", run: function () {
+    for (var i = 0; i < selectedAnnots.length; i++) {
+        var p = selectedAnnots[i];
+        p.author = "U355691";
+        p.subject = "blue";
+        p.strokeColor = ["RGB", 0, 0, 1];
+        p.fillColor = ["RGB", 0, 0, 1];
+        p.opacity = 0.30499267578125;
+        p.width = 0;
+        p.borderEffectStyle = "S";
+        //p.richContents = p.richContents.map(function (r) {
+            //r.textSize = 12;
+            //r.textColor = color.red;
+            //return r;
+        //});
+    }
+}},
+
+{ name: "yellow", group: "color", run: function () {
+    for (var i = 0; i < selectedAnnots.length; i++) {
+        var p = selectedAnnots[i];
+        p.author = "U355691";
+        p.subject = "yellow";
+        p.strokeColor = ["RGB", 1, 1, 0];
+        p.fillColor = ["RGB", 1, 1, 0];
+        p.opacity = 0.30499267578125;
+        p.width = 0;
+        p.borderEffectStyle = "S";
+        //p.richContents = p.richContents.map(function (r) {
+            //r.textSize = 12;
+            //r.textColor = color.red;
+            //return r;
+        //});
+    }
+}},
+
+
+
+{ name: "inv", group: "color", run: function () {
     for (var i = 0; i < selectedAnnots.length; i++) {
         var p = selectedAnnots[i];
         p.author = "U355691";
@@ -349,44 +389,9 @@ var actions = [
 
 { name: "-" },
 
+
+
 { name: "copyStyle", group: "style", run: function () {
-    var s = selectedAnnots[0];
-    if (!s) return app.alert("Select an annotation first.");
-    var t = (s.richContents && s.richContents[0]) || {};
-    global.copiedStyle = {
-        strokeColor: s.strokeColor,
-        fillColor: s.fillColor,
-        opacity: s.opacity,
-        width: s.width,
-        borderEffectStyle: s.borderEffectStyle,
-        textSize: t.textSize,
-        textColor: t.textColor
-    };
-}},
-
-{ name: "pasteStyle", group: "style", run: function () {
-    var c = global.copiedStyle;
-    if (!c) return app.alert("Copy a style first.");
-    var list = Array.prototype.slice.call(selectedAnnots);
-    function set(p, k, v) { try { p[k] = v; } catch (e) {} }
-    for (var i = 0; i < list.length; i++) {
-        var p = list[i];
-        set(p, "strokeColor", c.strokeColor);
-        set(p, "fillColor", c.fillColor);
-        set(p, "opacity", c.opacity);
-        set(p, "width", c.width);
-        set(p, "borderEffectStyle", c.borderEffectStyle);
-        if (c.textSize) try {
-            p.richContents = p.richContents.map(function (r) {
-                r.textSize = c.textSize;
-                r.textColor = c.textColor;
-                return r;
-            });
-        } catch (e) {}
-    }
-}},
-
-{ name: "copyStyle2", group: "style", run: function () {
     var s = selectedAnnots[0];
     if (!s) return app.alert("Select an annotation first.");
     var t = (s.richContents && s.richContents[0]) || {};
@@ -414,7 +419,7 @@ var actions = [
     };
 }},
 
-{ name: "pasteStyle2", group: "style", run: function () {
+{ name: "pasteStyle", group: "style", run: function () {
     var c = global.copiedStyle;
     if (!c) return app.alert("Copy a style first.");
     var list = Array.prototype.slice.call(selectedAnnots);
@@ -467,6 +472,7 @@ var actions = [
         set(p, "rect", (new Matrix2D).fromRotated(this, p.page).transform(c.rect));
     }
 }},
+
 
 
 { name: "-" },
@@ -565,7 +571,7 @@ var actions = [
 
 
 
-{ name: "extComments", run: function () {
+{ name: "extComments", group: "comments", run: function () {
     this.syncAnnotScan();
     var t = (this.getAnnots() || []).map(function (a) {
         return a.author + "_" + String(a.contents).replace(/[\r\n]+/g, " ") + "_" + (a.page + 1);
@@ -579,25 +585,9 @@ var actions = [
     });
 }},
 
-{ name: "sumComments", run: function () {
-    this.syncAnnotScan();
-    var c = {}, s = [], k;
-    (this.getAnnots() || []).forEach(function (a) { c[a.author] = (c[a.author] || 0) + 1; });
-    for (k in c) s.push(k + "_" + c[k]);
-    var t = s.sort().join("\r");
-    t && app.execDialog({
-        initialize: function (d) { d.load({ txt1: t }); },
-        description: { name: "Summary", elements: [{ type: "view", elements: [
-            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 400 },
-            { type: "ok" }
-        ] }] }
-    });
-}},
 
 
-
-
-{ name: "sumComments4", run: function () {
+{ name: "sumComments", group: "comments", run: function () {
     var doc = this, TAB = "\t", NL = "\r", xl = false;
     doc.syncAnnotScan();
     var A = doc.getAnnots() || [];
@@ -702,14 +692,7 @@ var actions = [
 
 
 
-
-
-
-
-
-
-
-{ name: "hidComments", run: function () {
+{ name: "hidComments", group: "comments", run: function () {
     this.syncAnnotScan();
     var t = (this.getAnnots() || []).filter(function (a) {
         return a.hidden || a.noView;
@@ -746,12 +729,6 @@ var actions = [
 
 
 { name: "destroybySubject", group: "destroy", run: function () {
-  var s = app.response("Subject of annotations to destroy:");
-  if (s) (this.getAnnots() || []).forEach(function (a) { if (a.subject == s) a.destroy(); });
-}},
-
-
-{ name: "destroybySubject2", group: "destroy", run: function () {
   var s = app.response("Subject of annotations to destroy:"), n = 0;
   this.syncAnnotScan();
   s && (this.getAnnots() || []).forEach(function (a) {
@@ -840,7 +817,18 @@ var actions = [
   sel.forEach(function (a) { a.modDate = d; });
 }},
 
+{ name: "copyDate", group: "date", run: function () {
+    var s = selectedAnnots[0];
+    if (!s) return app.alert("Select an annotation first.");
+    global.copiedDate = new Date((s.modDate || new Date()).getTime());
+}},
 
+{ name: "pasteDate", group: "date", run: function () {
+    var d = global.copiedDate;
+    if (!d) return app.alert("Copy a date first.");
+    var list = Array.prototype.slice.call(selectedAnnots);
+    for (var i = 0; i < list.length; i++) try { list[i].modDate = new Date(d.getTime()); } catch (e) {}
+}},
 
 { name: "delPages", group: "pages", run: function () {
     var d = {}, s = app.response("Pages to delete:");
@@ -887,25 +875,6 @@ var actions = [
     }
 }},
 
-
-{ name: "insPages", group: "pages", run: function () {
-    var s = app.response("Blank pages to insert (2,B3 = 2 before 3, 2,A3 = 2 after 3):");
-    if (!s) return;
-    var t = s.split(","), x = t[1] || "", n = +t[0], T = +x.slice(1), b;
-    if (!n || T < 1 || T > this.numPages) return;
-    b = this.getPageBox("Crop", T - 1);
-    for (var i = 0; i < n; i++)
-        this.newPage(T - 2 + /^a/i.test(x), b[2] - b[0], b[1] - b[3]);
-}},
-
-{ name: "insPages2", group: "pages", run: function () {
-    var s = app.response("Blank pages to insert (2,B3 = 2 before 3, 2,A3 = 2 after 3):");
-    if (!s) return;
-    var t = s.split(","), x = t.pop(), n = +t[0] || 1, T = +x.slice(1), i = T - 2 + /^a/i.test(x), b;
-    if (!(T > 0 && T <= this.numPages)) return;
-    b = this.getPageBox("Crop", Math.max(i, 0));
-    while (n--) this.newPage(i, b[2] - b[0], b[1] - b[3]);
-}},
 
 
 
