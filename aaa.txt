@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-File List Editor - an "Everything" (voidtools) style file list editor in Python.
+File List Editor v1.2 - an "Everything" (voidtools) style file list editor in Python.
 
 Run:      python filelist_editor.py            (or pythonw to hide the console)
           python filelist_editor.py list.efu   (open a saved list in a tab)
@@ -14,6 +14,8 @@ Optional: pip install tkinterdnd2   (drag & drop; the app offers to install it)
   and you can open Everything's .efu lists here. A plain .txt path list works too.
 * Everything this program generates (settings, session, tab backups) lives in the
   folder "filelist_editor_data" next to this .py file. Delete it to reset.
+* Refresh (button / F5): updates sizes and dates, removes items whose file was deleted
+  and adds new files that appeared in the folders you added with a "subfolders" drop option.
 * No file locks: the app only calls os.stat() on files (and reads them while you
   ask for checksums); it never keeps a file or folder handle open, so you can
   rename, move or delete files while they are in a list.
@@ -49,7 +51,7 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(APP_DIR if os.access(APP_DIR, os.W_OK) else os.path.expanduser("~"),
                         "filelist_editor_data")
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
-LIVE_INTERVAL = 1.5            # seconds between live checks (auto-slows on huge lists)
+VERSION = "1.2"
 EPOCH_DIFF = 11644473600       # seconds between 1601-01-01 and 1970-01-01 (FILETIME)
 EFU_HEADER = "Filename,Size,Date Modified,Date Created,Attributes"
 
@@ -851,6 +853,8 @@ class Doc:
         self.clean_after_scan = False
         self.rev, self.backup_rev = 0, -1     # rev changes whenever the list changes
         self.closed = False
+        self.sources = []                     # folders Refresh rescans: {"top": path, "exclude": [keys]}
+        self.removed = set()                  # keys of items the user removed: Refresh won't re-add them
 
     @property
     def name(self):
@@ -1116,8 +1120,7 @@ class App:
         self.q = queue.Queue()
         self._resort_pending = False
         self._last_rebuild = 0.0
-        self._quiet_refresh = False
-        self.live_on = bool(cfg.get("live", False))          # off by default
+        self._want_full = False             # set by the Refresh button / F5
         self.stopping = False
         self.wake = threading.Event()
 
@@ -1130,6 +1133,7 @@ class App:
         self._editor = None                 # inline rename box: (Entry widget, list entry)
         self._deferred = False              # a rebuild was postponed while renaming
         self.prune_on = bool(cfg.get("prune_deleted", True))
+        self.rescan_on = bool(cfg.get("rescan_new", True))
 
         self._style()
         self._build()
@@ -1205,7 +1209,6 @@ class App:
         r.geometry(geo)
         r.minsize(S(420), S(240))
 
-        self.live_var = tk.BooleanVar(value=self.live_on)
         self.mp_var = tk.BooleanVar(value=bool(self.cfg.get("match_path", False)))
         dm = self.cfg.get("drop_mode", "items")
         self.drop_var = tk.StringVar(value=dm if dm in dict(DROP_MODES) else "items")
@@ -1213,6 +1216,7 @@ class App:
         ot = self.cfg.get("on_top", "never")
         self.top_var = tk.StringVar(value=ot if ot in ("never", "always", "search") else "never")
         self.prune_var = tk.BooleanVar(value=self.prune_on)
+        self.rescan_var = tk.BooleanVar(value=self.rescan_on)
 
         # status bar (packed first so it keeps its place at the bottom)
         bar = ttk.Frame(r, padding=(S(6), S(2)))
@@ -1234,9 +1238,7 @@ class App:
         self.entry = ttk.Entry(top, textvariable=self.q_var)
         self.entry.pack(side="left", fill="x", expand=True)
         ttk.Button(top, text="Refresh", command=self.refresh).pack(side="left", padx=(S(4), 0))
-        ttk.Checkbutton(top, text="Live", variable=self.live_var,
-                        command=self._toggle_live).pack(side="left", padx=(S(6), S(2)))
-        ttk.Button(top, text="Save", command=self.save).pack(side="left", padx=(S(2), 0))
+        ttk.Button(top, text="Save", command=self.save).pack(side="left", padx=(S(4), 0))
 
         # list
         mid = ttk.Frame(r)
@@ -1354,7 +1356,8 @@ class App:
 
         m = top_menu("View")
         m.add_command(label="Refresh", accelerator="F5", command=self.refresh)
-        m.add_checkbutton(label="Live Update", variable=self.live_var, command=self._toggle_live)
+        m.add_checkbutton(label="Add New Files on Refresh", variable=self.rescan_var,
+                          command=self._toggle_rescan)
         m.add_checkbutton(label="Remove Deleted Items on Refresh", variable=self.prune_var,
                           command=self._toggle_prune)
         m.add_separator()
@@ -1812,7 +1815,8 @@ class App:
         tabs, keep = [], set()
         for d in self.docs:
             t = {"id": d.id, "title": d.title, "file": d.file_path, "dirty": d.dirty,
-                 "query": self.last_q if d is self.doc else d.query}
+                 "query": self.last_q if d is self.doc else d.query,
+                 "sources": d.sources, "removed": sorted(d.removed)}
             if d.dirty or (not d.file_path and d.entries):
                 bp = self._backup_path(d)
                 if d.rev != d.backup_rev or not os.path.exists(bp):
@@ -1833,10 +1837,10 @@ class App:
         try:
             os.makedirs(DATA_DIR, exist_ok=True)
             cfg = {
-                "geometry": self.root.geometry(), "live": self.live_on,
+                "geometry": self.root.geometry(),
                 "match_path": bool(self.mp_var.get()), "drop_mode": self.drop_var.get(),
                 "shell_menu": bool(self.shell_var.get()), "on_top": self.top_var.get(),
-                "prune_deleted": self.prune_on,
+                "prune_deleted": self.prune_on, "rescan_new": self.rescan_on,
                 "sort_col": self.sort_col, "sort_desc": self.sort_desc,
                 "widths": {c[0]: int(self.tree.column(c[0], "width")) for c in COLS},
                 "tabs": self._session_tabs(), "active": self.docs.index(self.doc),
@@ -1873,6 +1877,10 @@ class App:
                         continue
                 elif t.get("file"):
                     continue                      # saved list no longer exists: skip tab
+                src, rem = t.get("sources"), t.get("removed")
+                d.sources = [{"top": str(x["top"]), "exclude": [str(k) for k in x.get("exclude", [])]}
+                             for x in src if isinstance(x, dict) and x.get("top")] if isinstance(src, list) else []
+                d.removed = {str(k) for k in rem} if isinstance(rem, list) else set()
                 docs.append(d)
             except Exception:
                 traceback.print_exc()
@@ -1884,7 +1892,7 @@ class App:
         self.tabbar.redraw()
 
     # ------------------------------------------------------- adding entries
-    def _add_rows(self, doc, rows, dirty=True):
+    def _add_rows(self, doc, rows, dirty=True, explicit=True):
         n = 0
         for path, is_dir, size, mtime, ctime, attrs in rows:
             if not path:
@@ -1893,6 +1901,8 @@ class App:
             key = os.path.normcase(path)
             if key in doc.index:
                 continue
+            if explicit:
+                doc.removed.discard(key)          # added on purpose: Refresh may keep it again
             self.uid_seq += 1
             e = Entry(self.uid_seq, path, is_dir, size, mtime, ctime, attrs)
             doc.entries.append(e)
@@ -1922,7 +1932,28 @@ class App:
                     self.save_settings()
         self._start_scan(self.doc, paths, mode)
 
+    def _remember_sources(self, doc, paths, mode):
+        """Folders added with a 'subfolders' option are rescanned by Refresh."""
+        if mode not in ("items_sub", "sub_only"):
+            return
+        groups = {}
+        for p in paths:
+            p = os.path.abspath(p)
+            isdir = os.path.isdir(p)
+            top = p if isdir else os.path.dirname(p)
+            skip = groups.setdefault(os.path.normcase(top), (top, []))[1]
+            if mode == "sub_only" and not isdir:
+                skip.append(os.path.normcase(p))     # dragged files stay out of a 'subfolders only' list
+        for key, (top, skip) in groups.items():
+            for s in doc.sources:
+                if os.path.normcase(s["top"]) == key:
+                    s["exclude"] = [x for x in s["exclude"] if x in skip]
+                    break
+            else:
+                doc.sources.append({"top": top, "exclude": skip})
+
     def _start_scan(self, doc, paths, mode):
+        self._remember_sources(doc, paths, mode)
         doc.scanning += 1
         threading.Thread(target=self._collect, args=(doc, paths, mode), daemon=True).start()
         if doc is self.doc:
@@ -1997,6 +2028,10 @@ class App:
         sel = {int(i) for i in self.tree.selection()}
         if not sel:
             return
+        for uid in sel:
+            x = self.doc.by_uid.get(uid)
+            if x:
+                self.doc.removed.add(x.key)       # Refresh must not bring it back
         self._drop_uids(self.doc, sel)
         self.rebuild()
         self.flash("Removed %d item(s) from the list (files on disk untouched)" % len(sel))
@@ -2123,6 +2158,7 @@ class App:
 
     def _clear_doc(self, doc):
         doc.entries, doc.by_uid, doc.index = [], {}, set()
+        doc.sources, doc.removed = [], set()
         doc.rev += 1
 
     def clear_list(self):
@@ -2222,18 +2258,18 @@ class App:
             if d.dirty and not self.save(d):
                 return
 
-    # ----------------------------------------------------- refresh / live mode
+    # ------------------------------------------------------------------ refresh
     def refresh(self, quiet=False):
+        """quiet: only bring sizes/dates up to date (done when you switch tabs).
+        Otherwise a full Refresh: also removes deleted items and adds new files."""
         if not quiet:
             self.flash("Refreshing\u2026", 8000)
-        self._quiet_refresh = quiet
+            self._want_full = True
         self.wake.set()
 
-    def _toggle_live(self):
-        self.live_on = bool(self.live_var.get())
-        if self.live_on:
-            self.wake.set()
-        self.flash("Live update " + ("on" if self.live_on else "off"))
+    def _toggle_rescan(self):
+        self.rescan_on = bool(self.rescan_var.get())
+        self.flash("Refresh now %s new files" % ("adds" if self.rescan_on else "ignores"))
         self.save_settings()
 
     @staticmethod
@@ -2245,20 +2281,43 @@ class App:
             ok = cache[d] = os.path.exists(d + os.sep if d else os.sep)
         return ok
 
+    def _rescan_sources(self, doc):
+        """Worker thread: find files that appeared in the remembered folders. Returns how many."""
+        if not doc.sources:
+            return 0
+        known, removed = set(doc.index), set(doc.removed)
+        batch, total = [], 0
+        for src in list(doc.sources):
+            top = src["top"]
+            if self.stopping:
+                break
+            if not os.path.isdir(top):            # folder gone or drive unplugged: leave the list alone
+                continue
+            skip = set(src.get("exclude", []))
+            for fp, fst in walk_files(top):
+                k = os.path.normcase(os.path.normpath(fp))
+                if k in known or k in removed or k in skip:
+                    continue
+                known.add(k)
+                batch.append(stat_row(fp, fst))
+                total += 1
+                if len(batch) >= 2000:
+                    self.q.put(("radd", doc, batch))
+                    batch = []
+        if batch:
+            self.q.put(("radd", doc, batch))
+        return total
+
     def _watch(self):
-        """Background thread: os.stat() every entry of the active tab, report changes."""
-        interval = LIVE_INTERVAL
+        """Background thread: one pass over the active tab each time refresh() wakes it."""
         while True:
             try:
-                forced = self.wake.wait(interval if self.live_on else None)
+                self.wake.wait()
                 self.wake.clear()
-                quiet, self._quiet_refresh = self._quiet_refresh, False
+                full, self._want_full = self._want_full, False     # a real Refresh (button / F5)
                 if self.stopping:
                     return
-                if not (forced or self.live_on):
-                    continue
-                prune = forced and not quiet and self.prune_on   # only the Refresh button / F5
-                t0 = time.time()
+                prune = full and self.prune_on
                 doc = self.doc
                 snap = list(doc.entries)
                 ups, dead, drives = [], [], {}
@@ -2283,9 +2342,9 @@ class App:
                     self.q.put(("upd", doc, ups))
                 if dead:
                     self.q.put(("prune", doc, dead))
-                if forced and not quiet:
-                    self.q.put(("refreshed", doc, (len(snap), len(ups), len(dead))))
-                interval = max(LIVE_INTERVAL, (time.time() - t0) * 4)   # stay light on huge lists
+                nadd = self._rescan_sources(doc) if full and self.rescan_on else 0
+                if full:
+                    self.q.put(("refreshed", doc, (len(snap), len(ups), len(dead), nadd)))
             except Exception:
                 traceback.print_exc()
                 time.sleep(2)
@@ -2339,6 +2398,11 @@ class App:
                     doc.added_total += n
                     if doc is cur:
                         added += n
+                elif kind == "radd":              # new files found by Refresh
+                    keep = [r for r in data if os.path.normcase(os.path.normpath(r[0])) not in doc.removed]
+                    n = self._add_rows(doc, keep, explicit=False)
+                    if doc is cur:
+                        added += n
                 elif kind == "upd":
                     self._apply_updates(doc, data)
                 elif kind == "prune":
@@ -2356,10 +2420,12 @@ class App:
                     if doc is cur:
                         finished = True
                 elif kind == "refreshed" and doc is cur:
-                    total, nch, nrem = data
+                    total, nch, nrem, nadd = data
                     parts = []
                     if nch:
                         parts.append("%d changed" % nch)
+                    if nadd:
+                        parts.append("%d new added" % nadd)
                     if nrem:
                         parts.append("%d deleted removed" % nrem)
                     self.flash("Refreshed %s items - %s" % (format(total, ","),
@@ -2507,8 +2573,8 @@ class App:
         messagebox.showinfo("Search syntax", HELP, parent=self.root)
 
     def show_about(self):
-        messagebox.showinfo("About", "%s\n\nSettings, session and unsaved tab backups are stored in:\n%s"
-                            % (APP, DATA_DIR), parent=self.root)
+        messagebox.showinfo("About", "%s v%s\n\nSettings, session and unsaved tab backups are stored in:\n%s"
+                            % (APP, VERSION, DATA_DIR), parent=self.root)
 
     def open_data_folder(self):
         try:
