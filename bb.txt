@@ -2,7 +2,7 @@
 setlocal
 
 rem ======================================================================
-rem  Word to PDF (window version)
+rem  Word to PDF v1.2 (window version)    [wtp_v1.2.cmd]
 rem  Drag and drop one or more Word files onto this file, or double-click
 rem  it and add the files in the window.
 rem
@@ -11,6 +11,7 @@ rem     0 = open the window and wait until you press "Convert to PDF"
 rem     1 = quick mode: open the window, convert right away with the default
 rem         settings (see "Preset" in the PowerShell code to change them),
 rem         and close the window by itself when everything went fine
+rem         (so the "open output folder" buttons are only seen in mode 0)
 rem ======================================================================
 set "WD_QUIET=0"
 
@@ -52,6 +53,9 @@ $nf = [System.Text.NormalizationForm]::FormKC   # folds full-width / half-width 
 
 # Quick mode = no questions, converts right away (switch is the WD_QUIET line at the top of this file)
 $Quiet = ($env:WD_QUIET -eq '1')
+
+# Version of this file (also in its file name and in the title bar)
+$Version = '1.2'
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -112,7 +116,7 @@ function Set-DarkScroll($ctl) {
 #
 #     Word has no "fit to page" scaling, so that option of the Excel version does not exist here.
 #     "Print = B&W" is not a Word setting either: before the export the script makes the document
-#     black and white inside Word (text black, shading removed, pictures and shapes gray). This is
+#     black and white inside Word (text black, shading light gray, pictures and shapes gray). This is
 #     done on a temporary copy that is closed without saving, so nothing is ever written back.
 # =====================================================================================
 function Inch([double]$x) { $x * 72 }          # Word margins are in points (1 inch = 72 points)
@@ -132,7 +136,7 @@ $Options = @(
     # Print (Color / B&W) is always shown, in both "As saved in file" and "Custom". Color is the default.
     @{ Id = 'Color'; Label = 'Print'; Items = @(
         @{ C = 'COLOR'; S = 'Color'; T = 'Colored' }
-        @{ C = 'BW';    S = 'B&W';   T = 'Black and white (text black, no shading, pictures gray)' }
+        @{ C = 'BW';    S = 'B&W';   T = 'Black and white (text black, shading light gray, pictures gray)' }
     ) }
     @{ Id = 'Paper'; Label = 'Paper'; When = $isCustom; Items = @(
         @{ C = 'A4'; S = 'A4'; T = 'A4'; PS = @{ PaperSize = 7 } }
@@ -323,6 +327,68 @@ function Set-Progress([int]$done, [int]$total) {
     [System.Windows.Forms.Application]::DoEvents()
 }
 
+# Opens File Explorer on a folder (never a PDF)
+function Open-Folder([string]$path) {
+    if (-not (Test-Path -LiteralPath $path -PathType Container)) {
+        Show-Msg ('This folder no longer exists:' + "`r`n`r`n" + $path) 'Warning'
+        return
+    }
+    Start-Process -FilePath 'explorer.exe' -ArgumentList ('"' + $path + '"')
+}
+
+# After a run: one button per output folder. The PDFs are saved next to their Word files, so files from
+# different folders give several buttons. Clicking a button opens File Explorer on that folder.
+function Show-OpenButtons($pdfPaths) {
+    $openPanel.SuspendLayout()
+    foreach ($c in @($openPanel.Controls)) { $openPanel.Controls.Remove($c); $c.Dispose() }
+
+    $folders = New-Object 'System.Collections.Generic.List[string]'
+    $counts  = @{}
+    foreach ($f in @($pdfPaths)) {
+        $d = [System.IO.Path]::GetDirectoryName([string]$f)
+        $k = $d.ToLowerInvariant()
+        if ($counts.ContainsKey($k)) { $counts[$k] = $counts[$k] + 1 }
+        else { $counts[$k] = 1; $folders.Add($d) }
+    }
+
+    if ($folders.Count -gt 0) {
+        $head = New-Object System.Windows.Forms.Label
+        $head.Text      = 'OPEN OUTPUT FOLDER  (File Explorer)'
+        $head.AutoSize  = $true
+        $head.ForeColor = $Pal.Muted
+        $head.Margin    = New-Object System.Windows.Forms.Padding(0, 0, 0, (Px 4))
+        $openPanel.Controls.Add($head)
+
+        $maxW = $form.ClientSize.Width - (Px 28)
+        foreach ($d in $folders) {
+            $n     = $counts[$d.ToLowerInvariant()]
+            $label = 'Open folder:  ' + $d
+            if ($n -eq 1) { $label += '   (1 PDF)' } else { $label += ('   ({0} PDFs)' -f $n) }
+
+            $b = New-Object System.Windows.Forms.Button
+            $b.Text         = $label
+            $b.AutoEllipsis = $true
+            $b.UseMnemonic  = $false
+            $b.TextAlign    = 'MiddleLeft'
+            $b.Size         = New-Object System.Drawing.Size(([Math]::Min(((Get-TextWidth $label) + (Px 28)), $maxW)), (Px 26))
+            $b.Margin       = New-Object System.Windows.Forms.Padding(0, 0, 0, (Px 4))
+            $b.FlatStyle    = 'Flat'
+            $b.FlatAppearance.BorderSize         = 0
+            $b.FlatAppearance.MouseOverBackColor = $Pal.BtnHover
+            $b.UseVisualStyleBackColor = $false
+            $b.BackColor    = $Pal.Btn
+            $b.ForeColor    = $Pal.Text
+            $b.TabStop      = $false
+            $b.Tag          = $d
+            [void]$tip.SetToolTip($b, $d)
+            $b.Add_Click({ Open-Folder ([string]$this.Tag) })
+            $openPanel.Controls.Add($b)
+        }
+    }
+    $openPanel.Visible = ($folders.Count -gt 0)
+    $openPanel.ResumeLayout()
+}
+
 # Show / hide / enable controls to match the current state (settings, busy, number of files)
 function Update-Ui {
     $idle = -not $UI.Busy
@@ -374,12 +440,18 @@ function Release($o) {
 
 # ---- Print = B&W: the document is made black and white inside Word, in memory only ----
 #   text      -> automatic color (black), no highlighting
-#   shading   -> removed (characters, paragraphs, table cells); table and paragraph borders -> black
+#   shading   -> every shaded area (paragraph, character, table cell) becomes the same light gray ($BwShade)
+#   borders   -> table and paragraph borders black
 #   pictures  -> grayscale
-#   shapes    -> fills and lines become gray tones; a shape that contains text loses its fill
+#   shapes    -> lines and fills become gray tones; a shape that contains text gets the light gray $BwShade
 #   Not converted: charts, SmartArt and embedded objects (counted and reported in the log)
 # The document is a temporary copy and is closed without saving, so none of this is ever written back.
 $wdAuto = -16777216    # Word's "automatic" color (shows as black on white)
+
+# The light gray used for every shaded area. Word has no single "default" shading color, so this is its
+# standard "Gray-15%" (= "White, Background 1, Darker 15%", RGB 217,217,217). Other Word grays to use instead:
+#   Gray-5%  15987699 (243,243,243)    Gray-10%  15132390 (230,230,230)    Gray-25%  12632256 (192,192,192)
+$BwShade = 14277081
 
 # Office color value = R + G*256 + B*65536. Returns the gray tone of the same brightness.
 function ConvertTo-GrayRgb([int]$rgb) {
@@ -402,10 +474,58 @@ function Invoke-BwStep([scriptblock]$step, [switch]$Quiet) {
     }
 }
 
+# NONE = no shading or white, SHADED = a color or a pattern, MIXED = several values inside the range
+function Get-ShadeState($shading) {
+    $bg = [int]$shading.BackgroundPatternColor
+    $tx = [int]$shading.Texture
+    if ($bg -eq 9999999 -or $tx -eq 9999999) { return 'MIXED' }
+    if (($bg -ne $wdAuto -and $bg -ne 16777215) -or $tx -ne 0) { return 'SHADED' }
+    return 'NONE'
+}
+
+# Plain light gray fill (no pattern)
+function Set-LightShade($shading) {
+    $shading.Texture = 0                              # 0 = no pattern
+    $shading.ForegroundPatternColor = $wdAuto
+    $shading.BackgroundPatternColor = $BwShade
+}
+
+# Paragraph shading and character shading of a text area: shaded parts get the light gray, the rest stays as it is
+function Set-ShadingBw($r) {
+    $par = $r.ParagraphFormat.Shading
+    $chr = $r.Shading
+    $sp  = Get-ShadeState $par
+    $sc  = Get-ShadeState $chr
+    if ($sp -eq 'NONE' -and $sc -eq 'NONE') { return }                  # nothing is shaded here
+    if ($sp -ne 'MIXED' -and $sc -ne 'MIXED') {                         # one single shading for the whole area
+        if ($sp -eq 'SHADED') { Set-LightShade $par }
+        if ($sc -eq 'SHADED') { Set-LightShade $chr }
+        return
+    }
+    # Different shadings in one text area: look at every paragraph (and, if needed, every word in it)
+    foreach ($p in $r.Paragraphs) {
+        $ps = $p.Shading
+        if ((Get-ShadeState $ps) -ne 'NONE') { Set-LightShade $ps }
+        $pr = $p.Range
+        $cs = $pr.Shading
+        $st = Get-ShadeState $cs
+        if ($st -eq 'SHADED') { Set-LightShade $cs }
+        elseif ($st -eq 'MIXED') {
+            foreach ($w in $pr.Words) {
+                $ws = $w.Shading
+                if ((Get-ShadeState $ws) -ne 'NONE') { Set-LightShade $ws }
+            }
+        }
+    }
+}
+
 function Set-TableBw($t) {
-    Invoke-BwStep { $t.Shading.BackgroundPatternColor = $wdAuto }
-    Invoke-BwStep { $t.Shading.ForegroundPatternColor = $wdAuto }
-    Invoke-BwStep { $t.Shading.Texture = 0 }                          # 0 = no pattern
+    Invoke-BwStep {                                                   # every shaded cell -> light gray
+        foreach ($c in $t.Range.Cells) {
+            $cs = $c.Shading
+            if ((Get-ShadeState $cs) -ne 'NONE') { Set-LightShade $cs }
+        }
+    }
     Invoke-BwStep -Quiet { $t.Borders.InsideColor  = $wdAuto }
     Invoke-BwStep -Quiet { $t.Borders.OutsideColor = $wdAuto }
     Invoke-BwStep -Quiet { foreach ($n in $t.Tables) { Set-TableBw $n } }   # tables inside tables
@@ -439,15 +559,21 @@ function Set-ShapeBw($sh) {
         return
     }
 
-    # Text inside the shape: black, and no fill behind it so it stays readable
+    # Text inside the shape: black
     $hasText = $false
     try { $hasText = [bool]$sh.TextFrame.HasText } catch {}
     if ($hasText) { Invoke-BwStep { $sh.TextFrame.TextRange.Font.Color = $wdAuto } }
 
     Invoke-BwStep {
         if ($sh.Fill.Visible) {
-            if ($hasText) { $sh.Fill.Visible = 0 }
-            elseif ([int]$sh.Fill.Type -in 1, 2, 3) {                 # solid, patterned, gradient
+            $ft = [int]$sh.Fill.Type                                  # 1 solid, 2 patterned, 3 gradient
+            if ($hasText) {                                           # shape with text: light gray (white stays white)
+                if (-not ($ft -eq 1 -and [int]$sh.Fill.ForeColor.RGB -eq 16777215)) {
+                    $sh.Fill.Solid()
+                    $sh.Fill.ForeColor.RGB = $BwShade
+                }
+            }
+            elseif ($ft -in 1, 2, 3) {                                # shape without text: same brightness, no color
                 $sh.Fill.ForeColor.RGB = (ConvertTo-GrayRgb $sh.Fill.ForeColor.RGB)
                 $sh.Fill.BackColor.RGB = (ConvertTo-GrayRgb $sh.Fill.BackColor.RGB)
             }
@@ -464,12 +590,7 @@ function Set-RangeBw($r) {
     Invoke-BwStep { $r.Font.Color = $wdAuto }
     Invoke-BwStep -Quiet { $r.Font.UnderlineColor = $wdAuto }
     Invoke-BwStep -Quiet { $r.HighlightColorIndex = 0 }               # 0 = no highlighting
-    Invoke-BwStep { $r.Shading.BackgroundPatternColor = $wdAuto }
-    Invoke-BwStep { $r.Shading.ForegroundPatternColor = $wdAuto }
-    Invoke-BwStep { $r.Shading.Texture = 0 }
-    Invoke-BwStep { $r.ParagraphFormat.Shading.BackgroundPatternColor = $wdAuto }
-    Invoke-BwStep { $r.ParagraphFormat.Shading.ForegroundPatternColor = $wdAuto }
-    Invoke-BwStep { $r.ParagraphFormat.Shading.Texture = 0 }
+    Invoke-BwStep { Set-ShadingBw $r }
     Invoke-BwStep -Quiet { $r.ParagraphFormat.Borders.OutsideColor = $wdAuto }
 
     foreach ($t in $r.Tables) { Set-TableBw $t }
@@ -795,10 +916,12 @@ function Start-Convert {
     $UI.Busy   = $true
     $UI.Shared = $null
     Update-Ui
+    Show-OpenButtons @()
 
     $okList   = New-Object 'System.Collections.Generic.List[string]'
     $failList = New-Object 'System.Collections.Generic.List[string]'
     $skipList = New-Object 'System.Collections.Generic.List[string]'
+    $donePdf  = New-Object 'System.Collections.Generic.List[string]'
     $word     = $null
 
     try {
@@ -858,7 +981,7 @@ function Start-Convert {
                     $res.Text   = $msg
                 }
 
-                if ($res.Status -eq 'OK')        { $okList.Add($res.Text) }
+                if ($res.Status -eq 'OK')        { $okList.Add($res.Text); $donePdf.Add($job.Pdf) }
                 elseif ($res.Status -eq 'SKIP')  { Write-Log 'Skipped.' 'warn'; $skipList.Add($job.Name + '   (' + $res.Text + ')') }
                 else                             { $failList.Add($job.Name + '   (' + $res.Text + ')') }
 
@@ -890,6 +1013,7 @@ function Start-Convert {
             Write-Log '(If a failure is a paper-size error: Word needs a printer driver, e.g. Microsoft Print to PDF, to be installed.)' 'warn'
         }
         Write-Log ''
+        Show-OpenButtons $donePdf
     }
     catch {
         Write-Log ('ERROR: ' + $_.Exception.Message) 'err'
@@ -913,7 +1037,7 @@ try {
     Set-Console $false
 
     $form = New-Object System.Windows.Forms.Form
-    $form.Text          = 'Word to PDF'
+    $form.Text          = ('Word to PDF  v' + $Version)
     $form.AutoScaleMode = 'None'
     $form.Font          = $UIFont
     $form.BackColor     = $Pal.Bg
@@ -945,6 +1069,16 @@ try {
     $log.TabStop       = $false
     $log.Add_HandleCreated({ Set-DarkScroll $this })
     $logWrap.Controls.Add($log)
+
+    # ---- Output folder buttons (filled after a conversion: one button per folder) ----
+    $openPanel = New-Object System.Windows.Forms.FlowLayoutPanel
+    $openPanel.Dock          = 'Bottom'
+    $openPanel.FlowDirection = 'TopDown'
+    $openPanel.WrapContents  = $false
+    $openPanel.AutoSize      = $true
+    $openPanel.AutoSizeMode  = 'GrowAndShrink'
+    $openPanel.Padding       = New-Object System.Windows.Forms.Padding(0, (Px 8), 0, 0)
+    $openPanel.Visible       = $false
 
     # ---- Bottom bar: the one main button ----
     $bottom = New-Object System.Windows.Forms.FlowLayoutPanel
@@ -1126,6 +1260,7 @@ try {
 
     # ---- Put everything on the window (Fill first, the last Top added ends up highest) ----
     $form.Controls.Add($logWrap)
+    $form.Controls.Add($openPanel)
     $form.Controls.Add($bottom)
     $form.Controls.Add($progWrap)
     $form.Controls.Add($setPanel)
