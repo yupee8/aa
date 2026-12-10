@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# File: __fle_v1.9.py
+# File: __fle_v2.4.py
 """
-__fle_v1.9.py - File List Editor v1.9
+__fle_v2.4.py - File List Editor v2.4
 An "Everything" (voidtools) style file list editor in Python.
 
-Run:      python __fle_v1.9.py            (or pythonw to hide the console)
-          python __fle_v1.9.py list.efu   (open a saved list in a tab)
+Run:      python __fle_v2.4.py            (or pythonw to hide the console)
+          python __fle_v2.4.py list.efu   (open a saved list in a tab)
 Needs:    Python 3.8+ with tkinter.
 Optional: pip install tkinterdnd2   (drag & drop; the app offers to install it)
 
@@ -14,6 +14,11 @@ REVISION RULE: every revision shall increase the version inside the code (header
 docstring, VERSION) AND in the filename (__fle_vX.Y.py).
 The version after 1.9 is 2.1 (not 1.10 or 2.0).
 
+* The path at the bottom can be selected and copied.
+* Ctrl+X cuts (Esc cancels): Ctrl+V then moves the files, here or in Explorer.
+* Ctrl+V (Windows) copies the files on the clipboard into the folder of the selected
+  file (into the folder itself when a folder is selected) and adds them to the tab.
+* "R" button next to Refresh: pick a ready-made pattern, then edit it.
 * Drag a tab left or right to rearrange the tabs.
 * Ctrl+C copies the selected files (Windows), paste them in Explorer with Ctrl+V.
   Ctrl+Shift+C copies the full paths as text.
@@ -63,7 +68,7 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(APP_DIR if os.access(APP_DIR, os.W_OK) else os.path.expanduser("~"),
                         "filelist_editor_data")
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
-VERSION = "1.9"
+VERSION = "2.4"
 EPOCH_DIFF = 11644473600       # seconds between 1601-01-01 and 1970-01-01 (FILETIME)
 EFU_HEADER = "Filename,Size,Date Modified,Date Created,Attributes"
 
@@ -330,7 +335,7 @@ def enable_dark_menus():
         pass
 
 
-def copy_files_to_clipboard(hwnd, paths):
+def copy_files_to_clipboard(hwnd, paths, move=False):
     """Windows: put the files on the clipboard like Explorer does, plus their paths as text."""
     VP, UINT, BOOL = ctypes.c_void_p, ctypes.c_uint, ctypes.c_int
     k32, u32 = ctypes.WinDLL("kernel32"), ctypes.WinDLL("user32")
@@ -347,7 +352,7 @@ def copy_files_to_clipboard(hwnd, paths):
     # DROPFILES header: offset of the list (20), point, non-client flag, wide-char flag
     header = b"".join(n.to_bytes(4, "little") for n in (20, 0, 0, 0, 1))
     data = ((15, header + wide("\0".join(paths) + "\0\0")),                                  # CF_HDROP
-            (u32.RegisterClipboardFormatW("Preferred DropEffect"), (1).to_bytes(4, "little")),  # copy
+            (u32.RegisterClipboardFormatW("Preferred DropEffect"), (2 if move else 1).to_bytes(4, "little")),
             (13, wide("\r\n".join(paths) + "\0")))                                           # CF_UNICODETEXT
     for _ in range(10):                      # another program may hold the clipboard briefly
         if u32.OpenClipboard(hwnd):
@@ -369,6 +374,70 @@ def copy_files_to_clipboard(hwnd, paths):
                 raise OSError("could not set clipboard data")
     finally:
         u32.CloseClipboard()
+
+
+def clipboard_files(hwnd):
+    """Windows: the files currently on the clipboard (copied here or in Explorer)."""
+    VP, UINT = ctypes.c_void_p, ctypes.c_uint
+    u32, sh = ctypes.WinDLL("user32"), ctypes.WinDLL("shell32")
+    u32.OpenClipboard.argtypes = [VP]
+    u32.GetClipboardData.argtypes, u32.GetClipboardData.restype = [UINT], VP
+    u32.RegisterClipboardFormatW.argtypes = [ctypes.c_wchar_p]
+    k32 = ctypes.WinDLL("kernel32")
+    k32.GlobalLock.argtypes, k32.GlobalLock.restype = [VP], VP
+    k32.GlobalUnlock.argtypes = [VP]
+    sh.DragQueryFileW.argtypes, sh.DragQueryFileW.restype = [VP, UINT, VP, UINT], UINT
+    for _ in range(10):
+        if u32.OpenClipboard(hwnd):
+            break
+        time.sleep(0.03)
+    else:
+        raise OSError("the clipboard is busy")
+    try:
+        h = u32.GetClipboardData(15)                       # CF_HDROP
+        paths = []
+        for i in range(sh.DragQueryFileW(h, 0xFFFFFFFF, None, 0) if h else 0):
+            size = sh.DragQueryFileW(h, i, None, 0) + 1
+            buf = ctypes.create_unicode_buffer(size)
+            sh.DragQueryFileW(h, i, buf, size)
+            paths.append(buf.value)
+        effect = u32.GetClipboardData(u32.RegisterClipboardFormatW("Preferred DropEffect"))
+        p = effect and k32.GlobalLock(effect)
+        move = bool(p and ctypes.c_uint32.from_address(p).value & 2)
+        if p:
+            k32.GlobalUnlock(effect)
+        return paths, move
+    finally:
+        u32.CloseClipboard()
+
+
+def shell_copy(sources, dest, move=False):
+    """Windows: copy with Explorer's own progress and replace / skip dialogs."""
+    VP = ctypes.c_void_p
+
+    class FileOp(ctypes.Structure):                        # SHFILEOPSTRUCTW
+        if ctypes.sizeof(VP) == 4:
+            _pack_ = 1
+        _fields_ = [("hwnd", VP), ("func", ctypes.c_uint), ("src", VP), ("dst", VP),
+                    ("flags", ctypes.c_ushort), ("aborted", ctypes.c_int), ("maps", VP), ("title", VP)]
+
+    shell32, ole32 = ctypes.WinDLL("shell32"), ctypes.WinDLL("ole32")
+    ole32.CoInitialize(None)
+    try:
+        for same in (False, True):          # pasting into its own folder makes "name - Copy"
+            part = [p for p in sources
+                    if (os.path.normcase(os.path.dirname(p)) == os.path.normcase(dest)) == same]
+            if not part:
+                continue
+            src = ctypes.create_unicode_buffer("\0".join(part) + "\0")
+            dst = ctypes.create_unicode_buffer(dest + "\0")
+            op = FileOp(None, 1 if move else 2, ctypes.addressof(src), ctypes.addressof(dst),    # 1 = move, 2 = copy
+                        0x40 | (0x08 if same else 0))                             # allow undo, rename
+            rc = shell32.SHFileOperationW(ctypes.byref(op))
+            if rc and not op.aborted and rc != 1223:                              # 1223 = cancelled
+                raise OSError("copy failed (code %d)" % rc)
+    finally:
+        ole32.CoUninitialize()
 
 
 def _vcall(obj, idx, res, argtypes, *args):
@@ -630,6 +699,28 @@ def shell_popup(owner, x, y, paths, ours):
 
 # ============================================================ search / filter
 FUNCS = ("ext", "size", "dm", "path", "name", "regex", "file", "files", "folder", "folders")
+# Regex dropdown: (label, regex or submenu), None = separator. Add your own lines here.
+REVISIONS = "0ABCD"      # revision order; add letters here for later revisions
+
+
+def _rev_presets(r):
+    return tuple(("%s_%s.%s" % (d, r, x), r"%s_%s\.%s$" % (d, r, x))
+                 for d in ("", "_DESIGN") for x in ("pdf", "xlsx")) + (
+        None,
+        ("PDF or Excel", r"_%s\.(pdf|xlsx)$" % r),
+        ("Without DESIGN", r"(?<!_DESIGN)_%s\.(pdf|xlsx)$" % r))
+
+
+REGEX_PRESETS = (("2-character name, PDF", r"^.{2}\.pdf$"), None) + tuple(
+    ("Revision " + r, _rev_presets(r)) for r in REVISIONS) + (
+    None,
+    ("Any revision", r"_[%s]\.(pdf|xlsx)$" % REVISIONS),
+    ("Revision A or later", r"_[%s]\.(pdf|xlsx)$" % REVISIONS[1:]),
+    ("No revision", r"^(?!.*_[%s]\.[^.]+$).*\.(pdf|xlsx)$" % REVISIONS),
+    None,
+    ("Copies: (1) or - Copy", r"( \(\d+\)| - Copy.*)\.[^.]+$"),
+    ("Office temporary files", r"^~\$"),
+)
 TOKEN_RE = re.compile(r'(?:[^\s"]|"[^"]*"?)+')
 UNITS = {"": 1, "b": 1, "k": 1 << 10, "kb": 1 << 10, "m": 1 << 20, "mb": 1 << 20,
          "g": 1 << 30, "gb": 1 << 30, "t": 1 << 40, "tb": 1 << 40}
@@ -1447,9 +1538,17 @@ class App:
         bar.pack(side="bottom", fill="x")
         self.lbl_count = ttk.Label(bar, text="", foreground=MUTED)
         self.lbl_count.pack(side="left", anchor="n")
-        self.lbl_path = ttk.Label(bar, text="", width=1, anchor="w", justify="left", foreground=MUTED)
-        self.lbl_path.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(e.width - S(4), S(50))))
-        self.lbl_path.pack(side="left", fill="x", expand=True, padx=(S(10), 0))
+        p = self.path_box = tk.Text(bar, width=1, height=1, wrap="char", font=self.font, bg=BG, fg=MUTED,
+                                    bd=0, highlightthickness=0, padx=0, pady=0, cursor="xterm",
+                                    selectbackground=SEL, selectforeground="#ffffff",
+                                    inactiveselectbackground=SEL, state="disabled")
+        p.pack(side="left", fill="x", expand=True, padx=(S(10), 0))
+        pm = self._mk_menu()
+        pm.add_command(label="Copy", accelerator="Ctrl+C", command=self._copy_path_box)
+        p.bind("<Configure>", lambda e: self._fit_path_box())
+        p.bind("<Button-1>", lambda e: p.focus_set(), add="+")
+        p.bind("<Button-3>", lambda e: pm.tk_popup(e.x_root, e.y_root))
+        p.bind("<Control-a>", lambda e: (p.tag_add("sel", "1.0", "end-1c"), "break")[1])
 
         self.menubar = tk.Frame(r, bg=BG)
         self.menubar.pack(side="top", fill="x", padx=(S(2), 0))
@@ -1461,6 +1560,9 @@ class App:
         top.pack(side="top", fill="x")
         ttk.Button(top, text="\u21bb", style="Icon.TButton", width=2, command=self.refresh).pack(
             side="left", fill="y", padx=(0, S(4)))
+        self.btn_regex = ttk.Button(top, text="R", style="Icon.TButton", width=2,
+                                    command=self._show_regex_menu)
+        self.btn_regex.pack(side="left", fill="y", padx=(0, S(4)))
         self.q_var = tk.StringVar()
         self.entry = ttk.Entry(top, textvariable=self.q_var)
         self.entry.pack(side="left", fill="x", expand=True)
@@ -1495,6 +1597,8 @@ class App:
         hsb.grid(row=1, column=0, sticky="ew")
         hsb.grid_remove()
         t.tag_configure("odd", background=STRIPE)
+        t.tag_configure("cut", foreground="#6a6a6a")
+        self.cut_keys, self.cut_seq, self._cut_job = set(), 0, None
         t.tag_configure("folder", foreground=FOLDER_FG)
         t.tag_configure("missing", foreground=MISSING_FG)
 
@@ -1570,7 +1674,9 @@ class App:
         m.add_command(label="Open", accelerator="Enter", command=self.open_selected)
         m.add_command(label="Open Folder Location", accelerator="Ctrl+Enter", command=self.reveal_selected)
         m.add_separator()
+        m.add_command(label="Cut", accelerator="Ctrl+X", command=self.cut_files)
         m.add_command(label="Copy", accelerator="Ctrl+C", command=self.copy_files)
+        m.add_command(label="Paste", accelerator="Ctrl+V", command=self.paste_files)
         m.add_command(label="Copy Full Path", accelerator="Ctrl+Shift+C", command=lambda: self.copy("path"))
         m.add_command(label="Copy Name", command=lambda: self.copy("name"))
         m.add_command(label="Copy Folder Path", command=lambda: self.copy("folder"))
@@ -1629,7 +1735,9 @@ class App:
         c.add_command(label="Open Folder Location", accelerator="Ctrl+Enter",
                       command=self.reveal_selected)
         c.add_separator()
+        c.add_command(label="Cut", accelerator="Ctrl+X", command=self.cut_files)
         c.add_command(label="Copy", accelerator="Ctrl+C", command=self.copy_files)
+        c.add_command(label="Paste", accelerator="Ctrl+V", command=self.paste_files)
         c.add_command(label="Copy Full Path", accelerator="Ctrl+Shift+C", command=lambda: self.copy("path"))
         c.add_command(label="Copy Name", command=lambda: self.copy("name"))
         c.add_command(label="Copy Folder Path", command=lambda: self.copy("folder"))
@@ -1663,6 +1771,11 @@ class App:
         t.bind("<Control-a>", lambda ev: (self.select_all(), "break")[1])
         t.bind("<Control-c>", self._ctrl_c)
         t.bind("<Control-C>", self._ctrl_c)
+        t.bind("<Control-x>", lambda ev: (self.cut_files(), "break")[1])
+        t.bind("<Control-X>", lambda ev: (self.cut_files(), "break")[1])
+        t.bind("<Escape>", self._cancel_cut)
+        t.bind("<Control-v>", self._ctrl_v)
+        t.bind("<Control-V>", self._ctrl_v)
         t.bind("<Button-3>", self._ctx)
         if IS_MAC:
             t.bind("<Button-2>", self._ctx)
@@ -1703,6 +1816,35 @@ class App:
             pass
         for c in w.winfo_children():
             self._register_drop(c)
+
+    def _fill_regex_menu(self, menu, items):
+        for item in items:
+            if item is None:
+                menu.add_separator()
+            elif isinstance(item[1], str):
+                menu.add_command(label=item[0], accelerator=item[1],
+                                 command=lambda p=item[1]: self._use_regex(p))
+            else:
+                sub = self._mk_menu(menu)
+                self._fill_regex_menu(sub, item[1])
+                menu.add_cascade(label=item[0], menu=sub)
+
+    def _show_regex_menu(self):
+        m = getattr(self, "_regex_pop", None)
+        if m is None:
+            m = self._regex_pop = self._mk_menu()
+            self._fill_regex_menu(m, REGEX_PRESETS)
+        btn = self.btn_regex
+        m.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
+
+    def _use_regex(self, pattern):
+        """Put a preset in the search box, cursor inside the quotes, ready to edit."""
+        self._ph = False
+        self.entry.configure(foreground=FG)
+        self.q_var.set('regex:"%s"' % pattern)       # quotes keep | and spaces in one term
+        self.entry.focus_set()
+        self.entry.icursor(len(self.q_var.get()) - 1)
+        self.entry.xview_moveto(1)
 
     def _focus_search(self):
         self.entry.focus_set()
@@ -1813,7 +1955,7 @@ class App:
 
     # --------------------------------------------------------------- list view
     def _tags(self, e, i):
-        base = "missing" if e.missing else ("folder" if e.is_dir else "")
+        base = "cut" if e.key in self.cut_keys else "missing" if e.missing else ("folder" if e.is_dir else "")
         if base:
             return (base, "odd") if i & 1 else (base,)
         return ("odd",) if i & 1 else ()
@@ -1936,7 +2078,27 @@ class App:
         self._show_selected_path()
 
     def _set_path_label(self, text):
-        self.lbl_path.configure(text=text)
+        p = self.path_box
+        if p.get("1.0", "end-1c") != text:          # unchanged text keeps the user's selection
+            p.configure(state="normal")
+            p.delete("1.0", "end")
+            p.insert("1.0", text)
+            p.configure(state="disabled")
+            self._fit_path_box()
+
+    def _fit_path_box(self):
+        """Make the path box as tall as the wrapped text needs."""
+        p = self.path_box
+        n = max(1, int(p.tk.call(p._w, "count", "-update", "-displaylines", "1.0", "end") or 1))
+        if int(p.cget("height")) != n:
+            p.configure(height=n)
+        p.yview_moveto(0)
+
+    def _copy_path_box(self):
+        p = self.path_box
+        text = p.get("sel.first", "sel.last") if p.tag_ranges("sel") else p.get("1.0", "end-1c")
+        if text:
+            self._copy_text(text)
 
     def _show_selected_path(self):
         if self._flash_text:
@@ -2848,7 +3010,7 @@ class App:
         hashes = [(HASH_ID + i, label) for i, (label, _) in enumerate(HASHES)]
         hashes.append((HASH_ID + len(HASHES), "*"))
         ours = [(1, "Open\tEnter", 0), (2, "Open Folder Location\tCtrl+Enter", 0), (0, None, 0),
-                (8, "Copy\tCtrl+C", 0), (3, "Copy Full Path\tCtrl+Shift+C", 0), (4, "Copy Name", 0), (5, "Copy Folder Path", 0),
+                (10, "Cut\tCtrl+X", 0), (8, "Copy\tCtrl+C", 0), (9, "Paste\tCtrl+V", 0), (3, "Copy Full Path\tCtrl+Shift+C", 0), (4, "Copy Name", 0), (5, "Copy Folder Path", 0),
                 (0, "CRC SHA", 0, hashes), (0, None, 0),
                 (7, "Rename\tF2", 0), (6, "Remove from List\tDel", 0)]
         try:
@@ -2860,7 +3022,7 @@ class App:
             return False
         actions = {1: self.open_selected, 2: self.reveal_selected, 3: lambda: self.copy("path"),
                    4: lambda: self.copy("name"), 5: lambda: self.copy("folder"),
-                   6: self.remove_selected, 7: self.begin_rename, 8: self.copy_files}
+                   6: self.remove_selected, 7: self.begin_rename, 8: self.copy_files, 9: self.paste_files, 10: self.cut_files}
         if cid in actions:
             actions[cid]()
         elif HASH_ID <= cid <= HASH_ID + len(HASHES):
@@ -2933,21 +3095,130 @@ class App:
         self.root.clipboard_append(text)
         self.root.update()
 
-    def copy_files(self):
+    def copy_files(self, move=False):
         es = self.selected()
         if not es:
             return
         if not IS_WIN:
-            return self.copy("path")
+            return self.flash("Cut works on Windows only") if move else self.copy("path")
         paths = [os.path.normpath(e.path) for e in es if os.path.exists(e.path)]
         if not paths:
             return self.flash("Nothing to copy: file not found")
         try:
-            copy_files_to_clipboard(self.root.winfo_id(), paths)
+            copy_files_to_clipboard(self.root.winfo_id(), paths, move)
         except Exception as ex:
             return self.flash("Cannot copy files: %s" % ex)
         gone = len(es) - len(paths)
-        self.flash("Copied %d item(s)%s" % (len(paths), ", %d missing skipped" % gone if gone else ""))
+        self._set_cut({os.path.normcase(p) for p in paths} if move else set())
+        if move:
+            self.cut_seq = ctypes.windll.user32.GetClipboardSequenceNumber()
+            self._watch_cut()
+        self.flash("%s %d item(s)%s" % ("Cut" if move else "Copied", len(paths), ", %d missing skipped" % gone if gone else ""))
+
+    def cut_files(self):
+        self.copy_files(move=True)
+
+    def _set_cut(self, keys):
+        """Dim the rows that are cut, as Explorer does."""
+        self.cut_keys = keys
+        for i, e in enumerate(self.view):
+            if self.tree.exists(str(e.uid)):
+                self.tree.item(str(e.uid), tags=self._tags(e, i))
+
+    def _cancel_cut(self, ev=None):
+        if self.cut_keys:
+            if ctypes.windll.user32.GetClipboardSequenceNumber() == self.cut_seq:
+                self.root.clipboard_clear()
+            self._set_cut(set())
+
+    def _forget_moved(self, keys):
+        """Take moved files (and anything inside moved folders) out of every tab."""
+        if not keys:
+            return
+        inside = tuple(k + os.sep for k in keys)
+        for doc in self.docs:
+            uids = {x.uid for x in doc.entries if x.key in keys or x.key.startswith(inside)}
+            if uids:
+                self._drop_uids(doc, uids)
+        self.rebuild()
+
+    def _watch_cut(self):
+        """While files are cut: notice a paste in Explorer or a new clipboard content."""
+        if self._cut_job:
+            self.root.after_cancel(self._cut_job)
+            self._cut_job = None
+        gone = {k for k in self.cut_keys if not os.path.lexists(k)}
+        if gone:
+            self.cut_keys -= gone
+            self._forget_moved(gone)
+        if self.cut_keys and ctypes.windll.user32.GetClipboardSequenceNumber() != self.cut_seq:
+            self._set_cut(set())
+        if self.cut_keys:
+            self._cut_job = self.root.after(700, self._watch_cut)
+
+    def paste_files(self):
+        if not IS_WIN:
+            return self.flash("Pasting files works on Windows only")
+        folders = {}
+        for e in self.selected():
+            d = os.path.normpath(e.path if e.is_dir else e.parent)
+            folders[os.path.normcase(d)] = d
+        if len(folders) != 1:
+            return self.flash("To paste, select a file in the destination folder")
+        dest = next(iter(folders.values()))
+        if not os.path.isdir(dest):
+            return self.flash("Folder not found: " + dest)
+        try:
+            found, move = clipboard_files(self.root.winfo_id())
+            sources = [os.path.normpath(p) for p in found]
+        except Exception as ex:
+            return self.flash("Cannot read the clipboard: %s" % ex)
+        sources = [p for p in sources if os.path.exists(p)
+                   and not (move and os.path.normcase(os.path.dirname(p)) == os.path.normcase(dest))]
+        if not sources:
+            return self.flash("Nothing to paste (no files, or already in this folder)")
+        doc, result = self.doc, {}
+        seq = ctypes.windll.user32.GetClipboardSequenceNumber()
+
+        def snapshot():
+            with os.scandir(dest) as it:
+                return {os.path.normcase(f.name): (f.stat().st_mtime_ns, f.stat().st_size, f.path)
+                        for f in it}
+
+        def work():                          # off the UI thread so the window stays usable
+            try:
+                before = snapshot()
+                shell_copy(sources, dest, move)
+                names = {os.path.normcase(os.path.basename(p)) for p in sources}
+                result["new"] = [v[2] for n, v in snapshot().items()
+                                 if n not in before or (n in names and before[n] != v)]
+            except Exception as ex:
+                result["error"] = ex
+
+        job = threading.Thread(target=work)  # not a daemon: closing must not cut a copy in half
+        job.start()
+        self.flash("Pasting into " + dest)
+
+        def done():
+            if job.is_alive():
+                self.root.after(200, done)
+            elif "error" in result:
+                self.flash("Paste failed: %s" % result["error"])
+            else:
+                if move:
+                    moved = {os.path.normcase(p) for p in sources if not os.path.lexists(p)}
+                    self._forget_moved(moved)
+                    if moved and ctypes.windll.user32.GetClipboardSequenceNumber() == seq:
+                        self.root.clipboard_clear()        # a cut pastes only once
+                if result["new"] and doc in self.docs:
+                    self._start_scan(doc, result["new"], "items")
+                self.flash("%s %d item(s) into %s" % ("Moved" if move else "Pasted", len(result["new"]), dest))
+
+        done()
+
+    def _ctrl_v(self, ev):
+        self.paste_files()
+        return "break"
 
     def _ctrl_c(self, ev):
         if ev.state & 1:                     # Shift held
