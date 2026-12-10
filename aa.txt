@@ -621,127 +621,313 @@ var actions = [
     });
 }},
 
-{ name: "sumComments", group: "comments", run: function () {
-    var doc = this, TAB = "\t", NL = "\r", xl = false;
-    doc.syncAnnotScan();
-    var A = doc.getAnnots() || [];
+{ name: "sumSubject", group: "commentsexploded", run: function () {
+    this.syncAnnotScan();
+    var A = this.getAnnots() || [];
     if (!A.length) return app.alert("No comments found.", 3);
+    function clean(v) { return String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "") || "(none)"; }
+    function build(xl) {
+        var c = {}, rows = [], k;
+        A.forEach(function (a) { var v = clean(a.subject); (c["k:" + v] = c["k:" + v] || [v, 0])[1]++; });
+        for (k in c) rows.push(c[k]);
+        rows = rows.sort(function (x, y) { return y[1] - x[1] || (x[0] < y[0] ? -1 : 1); }).map(function (r) {
+            return xl ? r.join("\t") : (r[0].length > 60 ? r[0].slice(0, 57) + "..." : r[0]) + "_" + r[1];
+        });
+        return ["Total" + (xl ? "\t" : "_") + A.length, "", "SUBJECT" + (xl ? "\tCOUNT" : "")]
+            .concat(rows.length ? rows : ["(none)"]).join("\r");
+    }
+    function load(x) { return function (d) { d.load({ txt1: build(x) }); }; }
+    app.execDialog({ initialize: load(false), btn1: load(false), btn2: load(true),
+        description: { name: "Subject", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" }] },
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }] }] } });
+}},
 
-    function clean(v) {                           // one line, trimmed, "(none)" if empty
-        v = String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "");
-        return v || "(none)";
-    }
-    function count(key, num, fold, list) {        // -> [[label, count], ...] sorted
-        var c = {}, r = [], k, v;
-        (list || A).forEach(function (a) {
-            v = clean(key(a)); k = "k:" + (fold ? v.toLowerCase() : v);
-            (c[k] = c[k] || [v, 0])[1]++;
-        });
+{ name: "sumAuthorSubject", group: "commentsexploded", run: function () {
+    this.syncAnnotScan();
+    var A = this.getAnnots() || [];
+    if (!A.length) return app.alert("No comments found.", 3);
+    function clean(v) { return String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "") || "(none)"; }
+    function count(key) {
+        var c = {}, r = [], k;
+        A.forEach(function (a) { var v = clean(a[key]); (c["k:" + v] = c["k:" + v] || [v, 0])[1]++; });
         for (k in c) r.push(c[k]);
-        return r.sort(num ? function (x, y) { return x[0] - y[0]; }
-                          : function (x, y) { return y[1] - x[1] || (x[0] < y[0] ? -1 : 1); });
+        return r.sort(function (x, y) { return y[1] - x[1] || (x[0] < y[0] ? -1 : 1); });
     }
-    function sec(title, rows, pre) {              // one section: "name_count" or "name<TAB>count"
-        return [title + (xl ? TAB + "COUNT" : "")].concat(rows.length ? rows.map(function (r) {
-            var t = String(r[0]);
-            return xl ? t + TAB + r[1] : (pre || "") + (t.length > 60 ? t.slice(0, 57) + "..." : t) + "_" + r[1];
-        }) : ["(none)"], [""]);
-    }
-    function au(a) { return a.author; }
-    function su(a) { return a.subject; }
-    function nn(f) { return A.filter(f).length; }
-    function matrix() {                           // author x subject
-        var as = count(au), cols = count(su).map(function (s) { return s[0]; }), m = {}, out;
-        function g(a, c) { return m[a + TAB + c] || 0; }
-        A.forEach(function (a) { var k = clean(a.author) + TAB + clean(a.subject); m[k] = (m[k] || 0) + 1; });
-        if (xl) return ["AUTHOR x SUBJECT" + TAB + cols.join(TAB) + TAB + "TOTAL"].concat(as.map(function (r) {
-            return r[0] + TAB + cols.map(function (c) { return g(r[0], c); }).join(TAB) + TAB + r[1];
-        }), [""]);
-        out = ["AUTHOR x SUBJECT"];
-        as.forEach(function (r) {
-            cols.filter(function (c) { return g(r[0], c); })
-                .sort(function (x, y) { return g(r[0], y) - g(r[0], x); })
-                .forEach(function (c) { out.push(r[0] + "_" + c + "_" + g(r[0], c)); });
+    function build(xl) {
+        var cols = count("subject").map(function (s) { return s[0]; }), m = {}, rows = [];
+        A.forEach(function (a) { var k = clean(a.author) + "\t" + clean(a.subject); m[k] = (m[k] || 0) + 1; });
+        count("author").forEach(function (r) {
+            function g(c) { return m[r[0] + "\t" + c] || 0; }
+            if (xl) return rows.push([r[0]].concat(cols.map(g), r[1]).join("\t"));
+            cols.filter(g).sort(function (x, y) { return g(y) - g(x); })
+                .forEach(function (c) { rows.push(r[0] + "_" + c + "_" + g(c)); });
         });
-        return out.concat([""]);
+        return ["Total" + (xl ? "\t" : "_") + A.length, "", "AUTHOR x SUBJECT" + (xl ? "\t" + cols.join("\t") + "\tTOTAL" : "")]
+            .concat(rows.length ? rows : ["(none)"]).join("\r");
     }
-    function hidden(a) { return a.hidden || a.noView; }
-    var H = A.filter(hidden).sort(function (x, y) {   // hidden comments, sorted by author then page
+    function load(x) { return function (d) { d.load({ txt1: build(x) }); }; }
+    app.execDialog({ initialize: load(false), btn1: load(false), btn2: load(true),
+        description: { name: "Author x Subject", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" }] },
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }] }] } });
+}},
+
+{ name: "sumFlags", group: "commentsexploded", run: function () {
+    this.syncAnnotScan();
+    var A = this.getAnnots() || [];
+    if (!A.length) return app.alert("No comments found.", 3);
+    function build(xl) {
+        function n(f) { return A.filter(f).length; }
+        var rows = [["Hidden", n(function (a) { return a.hidden || a.noView; })],
+            ["Non-printing", n(function (a) { return !a.print; })],
+            ["Locked", n(function (a) { return a.lock; })],
+            ["Empty text", n(function (a) { return !/\S/.test(a.contents || ""); })]]
+            .map(function (r) { return r.join(xl ? "\t" : "_"); });
+        return ["Total" + (xl ? "\t" : "_") + A.length, "", "FLAGS" + (xl ? "\tCOUNT" : "")]
+            .concat(rows.length ? rows : ["(none)"]).join("\r");
+    }
+    function load(x) { return function (d) { d.load({ txt1: build(x) }); }; }
+    app.execDialog({ initialize: load(false), btn1: load(false), btn2: load(true),
+        description: { name: "Flags", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" }] },
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }] }] } });
+}},
+
+{ name: "sumSameContents", group: "commentsexploded", run: function () {
+    this.syncAnnotScan();
+    var A = this.getAnnots() || [];
+    if (!A.length) return app.alert("No comments found.", 3);
+    function clean(v) { return String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "") || "(none)"; }
+    function build(xl) {
+        var c = {}, rows = [], k;
+        A.forEach(function (a) { var v = clean(a.contents); (c["k:" + v.toLowerCase()] = c["k:" + v.toLowerCase()] || [v, 0])[1]++; });
+        for (k in c) rows.push(c[k]);
+        rows = rows.filter(function (r) { return r[1] > 1 && r[0] != "(none)"; }).sort(function (x, y) { return y[1] - x[1] || (x[0] < y[0] ? -1 : 1); }).map(function (r) {
+            return xl ? r.join("\t") : (r[0].length > 60 ? r[0].slice(0, 57) + "..." : r[0]) + "_" + r[1];
+        });
+        return ["Total" + (xl ? "\t" : "_") + A.length, "", "SAME CONTENTS (2+)" + (xl ? "\tCOUNT" : "")]
+            .concat(rows.length ? rows : ["(none)"]).join("\r");
+    }
+    function load(x) { return function (d) { d.load({ txt1: build(x) }); }; }
+    app.execDialog({ initialize: load(false), btn1: load(false), btn2: load(true),
+        description: { name: "Same Contents", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" }] },
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }] }] } });
+}},
+
+{ name: "sumAuthor", group: "commentsexploded", run: function () {
+    this.syncAnnotScan();
+    var A = this.getAnnots() || [];
+    if (!A.length) return app.alert("No comments found.", 3);
+    function clean(v) { return String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "") || "(none)"; }
+    function build(xl) {
+        var c = {}, rows = [], k;
+        A.forEach(function (a) { var v = clean(a.author); (c["k:" + v] = c["k:" + v] || [v, 0])[1]++; });
+        for (k in c) rows.push(c[k]);
+        rows = rows.sort(function (x, y) { return y[1] - x[1] || (x[0] < y[0] ? -1 : 1); }).map(function (r) {
+            return xl ? r.join("\t") : (r[0].length > 60 ? r[0].slice(0, 57) + "..." : r[0]) + "_" + r[1];
+        });
+        return ["Total" + (xl ? "\t" : "_") + A.length, "", "AUTHOR" + (xl ? "\tCOUNT" : "")]
+            .concat(rows.length ? rows : ["(none)"]).join("\r");
+    }
+    function load(x) { return function (d) { d.load({ txt1: build(x) }); }; }
+    app.execDialog({ initialize: load(false), btn1: load(false), btn2: load(true),
+        description: { name: "Author", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" }] },
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }] }] } });
+}},
+
+{ name: "sumType", group: "commentsexploded", run: function () {
+    this.syncAnnotScan();
+    var A = this.getAnnots() || [];
+    if (!A.length) return app.alert("No comments found.", 3);
+    function clean(v) { return String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "") || "(none)"; }
+    function build(xl) {
+        var c = {}, rows = [], k;
+        A.forEach(function (a) { var v = clean(a.type); (c["k:" + v] = c["k:" + v] || [v, 0])[1]++; });
+        for (k in c) rows.push(c[k]);
+        rows = rows.sort(function (x, y) { return y[1] - x[1] || (x[0] < y[0] ? -1 : 1); }).map(function (r) {
+            return xl ? r.join("\t") : (r[0].length > 60 ? r[0].slice(0, 57) + "..." : r[0]) + "_" + r[1];
+        });
+        return ["Total" + (xl ? "\t" : "_") + A.length, "", "TYPE" + (xl ? "\tCOUNT" : "")]
+            .concat(rows.length ? rows : ["(none)"]).join("\r");
+    }
+    function load(x) { return function (d) { d.load({ txt1: build(x) }); }; }
+    app.execDialog({ initialize: load(false), btn1: load(false), btn2: load(true),
+        description: { name: "Type", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" }] },
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }] }] } });
+}},
+
+{ name: "sumHiddenByPage", group: "commentsexploded", run: function () {
+    this.syncAnnotScan();
+    var A = this.getAnnots() || [];
+    if (!A.length) return app.alert("No comments found.", 3);
+    function clean(v) { return String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "") || "(none)"; }
+    var H = A.filter(function (a) { return a.hidden || a.noView; }).sort(function (x, y) {
         var p = clean(x.author), q = clean(y.author);
         return p < q ? -1 : p > q ? 1 : x.page - y.page;
     });
-    function tbl(head, rows) { return [head].concat(rows.length ? rows : ["(none)"], [""]); }
-    function hidPage() {                          // hidden: author + page + count
+    function build(xl) {
         var G = [];
-        H.forEach(function (a) {                  // H is sorted, so same author+page are next to each other
+        H.forEach(function (a) {
             var n = clean(a.author), l = G[G.length - 1];
             if (l && l[0] == n && l[1] == a.page + 1) l[2]++; else G.push([n, a.page + 1, 1]);
         });
-        return tbl(xl ? "HIDDEN AUTHOR" + TAB + "PAGE" + TAB + "COUNT" : "HIDDEN BY AUTHOR/PAGE", G.map(function (g) {
-            return xl ? g.join(TAB) : g[0] + "_p" + g[1] + "_" + g[2];
-        }));
+        var rows = G.map(function (g) { return xl ? g.join("\t") : g[0] + "_p" + g[1] + "_" + g[2]; });
+        return ["Total" + (xl ? "\t" : "_") + A.length, "", xl ? "HIDDEN AUTHOR\tPAGE\tCOUNT" : "HIDDEN BY AUTHOR/PAGE"]
+            .concat(rows.length ? rows : ["(none)"]).join("\r");
     }
-    function hidList() {                          // hidden: one line per comment
-        return tbl(xl ? "HIDDEN AUTHOR" + TAB + "PAGE" + TAB + "SUBJECT" + TAB + "CONTENTS" : "HIDDEN LIST", H.map(function (a) {
-            var f = [clean(a.author), xl ? a.page + 1 : "p" + (a.page + 1), clean(a.subject), clean(a.contents)];
-            if (!xl && f[3].length > 40) f[3] = f[3].slice(0, 37) + "...";
-            return f.join(xl ? TAB : "_");
-        }));
+    function load(x) { return function (d) { d.load({ txt1: build(x) }); }; }
+    app.execDialog({ initialize: load(false), btn1: load(false), btn2: load(true),
+        description: { name: "Hidden by Author/Page", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" }] },
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }] }] } });
+}},
+
+{ name: "sumPage", group: "commentsexploded", run: function () {
+    this.syncAnnotScan();
+    var A = this.getAnnots() || [];
+    if (!A.length) return app.alert("No comments found.", 3);
+    function clean(v) { return String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "") || "(none)"; }
+    function build(xl) {
+        var c = {}, rows = [], k;
+        A.forEach(function (a) { var v = clean(a.page + 1); (c["k:" + v] = c["k:" + v] || [v, 0])[1]++; });
+        for (k in c) rows.push(c[k]);
+        rows = rows.sort(function (x, y) { return x[0] - y[0]; }).map(function (r) {
+            return xl ? r.join("\t") : "p" + (r[0].length > 60 ? r[0].slice(0, 57) + "..." : r[0]) + "_" + r[1];
+        });
+        return ["Total" + (xl ? "\t" : "_") + A.length, "", "PAGE" + (xl ? "\tCOUNT" : "")]
+            .concat(rows.length ? rows : ["(none)"]).join("\r");
     }
+    function load(x) { return function (d) { d.load({ txt1: build(x) }); }; }
+    app.execDialog({ initialize: load(false), btn1: load(false), btn2: load(true),
+        description: { name: "Page", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" }] },
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }] }] } });
+}},
+
+{ name: "sumHiddenList", group: "commentsexploded", run: function () {
+    this.syncAnnotScan();
+    var A = this.getAnnots() || [];
+    if (!A.length) return app.alert("No comments found.", 3);
+    function clean(v) { return String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "") || "(none)"; }
+    var H = A.filter(function (a) { return a.hidden || a.noView; }).sort(function (x, y) {
+        var p = clean(x.author), q = clean(y.author);
+        return p < q ? -1 : p > q ? 1 : x.page - y.page;
+    });
+    function build(xl) {
+        var rows = H.map(function (a) {
+            var t = clean(a.contents);
+            if (!xl && t.length > 40) t = t.slice(0, 37) + "...";
+            return [clean(a.author), (xl ? "" : "p") + (a.page + 1), clean(a.subject), t].join(xl ? "\t" : "_");
+        });
+        return ["Total" + (xl ? "\t" : "_") + A.length, "", xl ? "HIDDEN AUTHOR\tPAGE\tSUBJECT\tCONTENTS" : "HIDDEN LIST"]
+            .concat(rows.length ? rows : ["(none)"]).join("\r");
+    }
+    function load(x) { return function (d) { d.load({ txt1: build(x) }); }; }
+    app.execDialog({ initialize: load(false), btn1: load(false), btn2: load(true),
+        description: { name: "Hidden List", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" }] },
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }] }] } });
+}},
+
+{ name: "sumCommentsByDate", group: "commentsexploded", run: function () {
+    this.syncAnnotScan();
+    var A = this.getAnnots() || [];
+    if (!A.length) return app.alert("No comments found.", 3);
+    function clean(v) { return String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "") || "(none)"; }
     function cmp(p, q) { return p < q ? -1 : p > q ? 1 : 0; }
-    function day(a) {                             // comment date as yyyy-mm-dd (change to a.creationDate for created date)
+    function day(a) {   // use a.creationDate first if you want the created date
         var d = a.modDate || a.creationDate;
         return d ? util.printd("yyyy-mm-dd", d) : "(none)";
     }
-    function byDate(title, list, stamp) {         // each date, then its comments/stamps listed below it
-        var head = ["AUTHOR", "SUBJECT", "PAGE", "CONTENTS"].concat(stamp ? ["AP", "APCosObj"] : []),
-            out = [title + (xl ? " DATE" + TAB + head.join(TAB) : " BY DATE")], last = "";
-        list.slice().sort(function (x, y) {
+    function build(xl) {
+        var rows = [], last = "";
+        A.slice().sort(function (x, y) {
             return cmp(day(x), day(y)) || cmp(clean(x.author), clean(y.author)) || x.page - y.page;
         }).forEach(function (a) {
-            var d = day(a), f = [clean(a.author), clean(a.subject), xl ? a.page + 1 : "p" + (a.page + 1), clean(a.contents)];
-            if (!xl && f[3].length > 40) f[3] = f[3].slice(0, 37) + "...";
-            if (stamp) f.push(clean(a.AP), clean(a.APCosObj));
-            if (xl) out.push(d + TAB + f.join(TAB));
-            else { if (d != last) out.push(d); out.push(f.join("_")); last = d; }
+            var d = day(a), t = clean(a.contents);
+            if (!xl && t.length > 40) t = t.slice(0, 37) + "...";
+            var f = [clean(a.author), clean(a.subject), (xl ? "" : "p") + (a.page + 1), t];
+            if (xl) return rows.push([d].concat(f).join("\t"));
+            if (d != last) rows.push(last = d);
+            rows.push(f.join("_"));
         });
-        return out.concat(out.length > 1 ? [""] : ["(none)", ""]);
+        return ["Total" + (xl ? "\t" : "_") + A.length, "", "COMMENTS" + (xl ? " DATE\tAUTHOR\tSUBJECT\tPAGE\tCONTENTS" : " BY DATE")]
+            .concat(rows.length ? rows : ["(none)"]).join("\r");
     }
-    function build(excel) {
-        xl = excel;
-        return ["Total" + (xl ? TAB : "_") + A.length, ""].concat(
-            sec("SUBJECT", count(su)),
-            matrix(),
-            sec("FLAGS", [["Hidden",       nn(hidden)],
-                          ["Non-printing", nn(function (a) { return !a.print; })],
-                          ["Locked",       nn(function (a) { return a.lock; })],
-                          ["Empty text",   nn(function (a) { return clean(a.contents) == "(none)"; })]]),
-            sec("SAME CONTENTS (2+)", count(function (a) { return a.contents; }, 0, 1)
-                .filter(function (r) { return r[1] > 1 && r[0] != "(none)"; })),
-            sec("AUTHOR",  count(au)),
-            sec("TYPE",    count(function (a) { return a.type; })),
-            hidPage(),
-            sec("PAGE",    count(function (a) { return a.page + 1; }, 1), "p"),
-            hidList(),
-            byDate("COMMENTS", A),
-            byDate("STAMPS", A.filter(function (a) { return a.type == "Stamp"; }), 1)
-        ).join(NL).replace(/\s+$/, "");
-    }
-
-    var text = { read: build(false), xls: build(true) };
-    app.execDialog({
-        initialize: function (d) { d.load({ txt1: text.read }); },
-        btn1: function (d) { d.load({ txt1: text.read }); },
-        btn2: function (d) { d.load({ txt1: text.xls }); },
-        description: { name: "Summary", elements: [{ type: "view", elements: [
+    function load(x) { return function (d) { d.load({ txt1: build(x) }); }; }
+    app.execDialog({ initialize: load(false), btn1: load(false), btn2: load(true),
+        description: { name: "Comments by Date", elements: [{ type: "view", elements: [
             { type: "view", align_children: "align_row", elements: [
                 { type: "button", item_id: "btn1", name: "Reading view" },
-                { type: "button", item_id: "btn2", name: "Excel view" }
-            ]},
+                { type: "button", item_id: "btn2", name: "Excel view" }] },
             { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 500 },
-            { type: "ok" }
-        ] }] }
-    });
+            { type: "ok" }] }] } });
+}},
+
+{ name: "sumStampsByDate", group: "commentsexploded", run: function () {
+    this.syncAnnotScan();
+    var A = this.getAnnots() || [];
+    if (!A.length) return app.alert("No comments found.", 3);
+    function clean(v) { return String(v == null ? "" : v).replace(/\s+/g, " ").replace(/^ | $/g, "") || "(none)"; }
+    function cmp(p, q) { return p < q ? -1 : p > q ? 1 : 0; }
+    function day(a) {   // use a.creationDate first if you want the created date
+        var d = a.modDate || a.creationDate;
+        return d ? util.printd("yyyy-mm-dd", d) : "(none)";
+    }
+    function build(xl) {
+        var rows = [], last = "";
+        A.filter(function (a) { return a.type == "Stamp"; }).sort(function (x, y) {
+            return cmp(day(x), day(y)) || cmp(clean(x.author), clean(y.author)) || x.page - y.page;
+        }).forEach(function (a) {
+            var d = day(a), t = clean(a.contents);
+            if (!xl && t.length > 40) t = t.slice(0, 37) + "...";
+            var f = [clean(a.author), clean(a.subject), (xl ? "" : "p") + (a.page + 1), t, clean(a.AP), clean(a.APCosObj)];
+            if (xl) return rows.push([d].concat(f).join("\t"));
+            if (d != last) rows.push(last = d);
+            rows.push(f.join("_"));
+        });
+        return ["Total" + (xl ? "\t" : "_") + A.length, "", "STAMPS" + (xl ? " DATE\tAUTHOR\tSUBJECT\tPAGE\tCONTENTS\tAP\tAPCosObj" : " BY DATE")]
+            .concat(rows.length ? rows : ["(none)"]).join("\r");
+    }
+    function load(x) { return function (d) { d.load({ txt1: build(x) }); }; }
+    app.execDialog({ initialize: load(false), btn1: load(false), btn2: load(true),
+        description: { name: "Stamps by Date", elements: [{ type: "view", elements: [
+            { type: "view", align_children: "align_row", elements: [
+                { type: "button", item_id: "btn1", name: "Reading view" },
+                { type: "button", item_id: "btn2", name: "Excel view" }] },
+            { type: "edit_text", item_id: "txt1", multiline: true, readonly: true, font: "palette", width: 600, height: 500 },
+            { type: "ok" }] }] } });
 }},
 
 { name: "sumComments", group: "comments", run: function () {
