@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# File: __fle_v1.8.py
+# File: __fle_v1.9.py
 """
-__fle_v1.8.py - File List Editor v1.8
+__fle_v1.9.py - File List Editor v1.9
 An "Everything" (voidtools) style file list editor in Python.
 
-Run:      python __fle_v1.8.py            (or pythonw to hide the console)
-          python __fle_v1.8.py list.efu   (open a saved list in a tab)
+Run:      python __fle_v1.9.py            (or pythonw to hide the console)
+          python __fle_v1.9.py list.efu   (open a saved list in a tab)
 Needs:    Python 3.8+ with tkinter.
 Optional: pip install tkinterdnd2   (drag & drop; the app offers to install it)
 
+REVISION RULE: every revision shall increase the version inside the code (header,
+docstring, VERSION) AND in the filename (__fle_vX.Y.py).
+The version after 1.9 is 2.1 (not 1.10 or 2.0).
+
+* Drag a tab left or right to rearrange the tabs.
+* Ctrl+C copies the selected files (Windows), paste them in Explorer with Ctrl+V.
+  Ctrl+Shift+C copies the full paths as text.
 * Tabs: every tab is a file list. Unsaved tabs survive closing the app (like
   Notepad++): they are restored on the next start and can be saved later.
   Tabs can be renamed (a saved list's file is renamed too, an unsaved tab just
@@ -56,7 +63,7 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(APP_DIR if os.access(APP_DIR, os.W_OK) else os.path.expanduser("~"),
                         "filelist_editor_data")
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
-VERSION = "1.8"
+VERSION = "1.9"
 EPOCH_DIFF = 11644473600       # seconds between 1601-01-01 and 1970-01-01 (FILETIME)
 EFU_HEADER = "Filename,Size,Date Modified,Date Created,Attributes"
 
@@ -321,6 +328,47 @@ def enable_dark_menus():
         ux[136]()                                # FlushMenuThemes
     except Exception:
         pass
+
+
+def copy_files_to_clipboard(hwnd, paths):
+    """Windows: put the files on the clipboard like Explorer does, plus their paths as text."""
+    VP, UINT, BOOL = ctypes.c_void_p, ctypes.c_uint, ctypes.c_int
+    k32, u32 = ctypes.WinDLL("kernel32"), ctypes.WinDLL("user32")
+    for f, res, args in ((k32.GlobalAlloc, VP, [UINT, ctypes.c_size_t]), (k32.GlobalLock, VP, [VP]),
+                         (k32.GlobalUnlock, BOOL, [VP]), (k32.GlobalFree, VP, [VP]),
+                         (u32.OpenClipboard, BOOL, [VP]), (u32.EmptyClipboard, BOOL, []),
+                         (u32.CloseClipboard, BOOL, []), (u32.SetClipboardData, VP, [UINT, VP]),
+                         (u32.RegisterClipboardFormatW, UINT, [ctypes.c_wchar_p])):
+        f.restype, f.argtypes = res, args
+
+    def wide(text):
+        return text.encode("utf-16-le", "surrogatepass")
+
+    # DROPFILES header: offset of the list (20), point, non-client flag, wide-char flag
+    header = b"".join(n.to_bytes(4, "little") for n in (20, 0, 0, 0, 1))
+    data = ((15, header + wide("\0".join(paths) + "\0\0")),                                  # CF_HDROP
+            (u32.RegisterClipboardFormatW("Preferred DropEffect"), (1).to_bytes(4, "little")),  # copy
+            (13, wide("\r\n".join(paths) + "\0")))                                           # CF_UNICODETEXT
+    for _ in range(10):                      # another program may hold the clipboard briefly
+        if u32.OpenClipboard(hwnd):
+            break
+        time.sleep(0.03)
+    else:
+        raise OSError("the clipboard is busy")
+    try:
+        u32.EmptyClipboard()
+        for fmt, raw in data:
+            h = k32.GlobalAlloc(0x0002, len(raw))
+            p = h and k32.GlobalLock(h)
+            if not p:
+                raise MemoryError("clipboard allocation failed")
+            ctypes.memmove(p, raw, len(raw))
+            k32.GlobalUnlock(h)
+            if not u32.SetClipboardData(fmt, h):
+                k32.GlobalFree(h)
+                raise OSError("could not set clipboard data")
+    finally:
+        u32.CloseClipboard()
 
 
 def _vcall(obj, idx, res, argtypes, *args):
@@ -977,11 +1025,13 @@ class TabBar(tk.Canvas):
         S = app.S
         super().__init__(parent, height=S(26), bg=BG, highlightthickness=0, bd=0)
         self.app, self.off, self.hover = app, 0, None
+        self.drag, self.press_x = None, 0
         self.hits, self.plus_box = [], (0, 0)
         self.tw = self.avail = self.total = 0
         self.arrows = None                  # ((x0, x1), (x0, x1)) of the < > buttons while tabs overflow
         self.xfont = tkfont.Font(family=app.font.actual("family"), size=12)
         for seq, fn in (("<Configure>", lambda e: self.redraw()), ("<Button-1>", self._click),
+                        ("<B1-Motion>", self._drag), ("<ButtonRelease-1>", self._drop),
                         ("<Button-2>", self._middle), ("<Button-3>", self._right),
                         ("<Double-1>", self._double), ("<Motion>", self._motion),
                         ("<Leave>", lambda e: self._set_hover(None)),
@@ -993,7 +1043,7 @@ class TabBar(tk.Canvas):
     def _geom(self):
         S, n, w = self.app.S, len(self.app.docs), self.winfo_width()
         room = max(S(80), w - S(30))                       # strip width, room kept for the +
-        tw = max(S(60), min(S(85), room // max(1, n)))
+        tw = max(S(90), min(S(128), room // max(1, n)))
         total = tw * n
         ov = total > room
         avail = max(S(80), room - S(40)) if ov else room   # the < > buttons take S(40) on overflow
@@ -1088,6 +1138,7 @@ class TabBar(tk.Canvas):
 
     def _click(self, e):
         k, hit = self._arrow(e.x), self._hit(e.x)
+        self.drag, self.press_x = None, e.x
         if k is not None:
             self._step(1 if k else -1)
         elif hit:
@@ -1096,8 +1147,32 @@ class TabBar(tk.Canvas):
                 self.app.close_doc(hit[0])
             else:
                 self.app.switch_to(hit[0])
+                self.drag = hit[0]
         elif self.plus_box[0] <= e.x <= self.plus_box[1]:
             self.app.new_tab()
+
+    def _drag(self, e):
+        docs, S = self.app.docs, self.app.S
+        if self.drag not in docs or abs(e.x - self.press_x) < S(5):
+            return
+        self.press_x = -10000                          # threshold passed, now follow the mouse
+        self.configure(cursor="sb_h_double_arrow")
+        if self.arrows:                                # scroll when dragged to an edge
+            if e.x < S(12):
+                self.off -= S(16)
+            elif e.x > self.avail - S(12):
+                self.off += S(16)
+            self._geom()
+        x = max(0, min(e.x, self.avail - 1))
+        i = max(0, min((x + self.off) // self.tw, len(docs) - 1))
+        if docs[i] is not self.drag:
+            docs.remove(self.drag)
+            docs.insert(i, self.drag)
+        self.redraw()
+
+    def _drop(self, e):
+        self.drag = None
+        self.configure(cursor="")
 
     def _middle(self, e):
         hit = self._hit(e.x)
@@ -1371,8 +1446,9 @@ class App:
         bar = ttk.Frame(r, padding=(S(6), S(2)))
         bar.pack(side="bottom", fill="x")
         self.lbl_count = ttk.Label(bar, text="", foreground=MUTED)
-        self.lbl_count.pack(side="left")
-        self.lbl_path = ttk.Label(bar, text="", width=1, anchor="e", foreground=MUTED)
+        self.lbl_count.pack(side="left", anchor="n")
+        self.lbl_path = ttk.Label(bar, text="", width=1, anchor="w", justify="left", foreground=MUTED)
+        self.lbl_path.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(e.width - S(4), S(50))))
         self.lbl_path.pack(side="left", fill="x", expand=True, padx=(S(10), 0))
 
         self.menubar = tk.Frame(r, bg=BG)
@@ -1494,7 +1570,8 @@ class App:
         m.add_command(label="Open", accelerator="Enter", command=self.open_selected)
         m.add_command(label="Open Folder Location", accelerator="Ctrl+Enter", command=self.reveal_selected)
         m.add_separator()
-        m.add_command(label="Copy Full Path", accelerator="Ctrl+C", command=lambda: self.copy("path"))
+        m.add_command(label="Copy", accelerator="Ctrl+C", command=self.copy_files)
+        m.add_command(label="Copy Full Path", accelerator="Ctrl+Shift+C", command=lambda: self.copy("path"))
         m.add_command(label="Copy Name", command=lambda: self.copy("name"))
         m.add_command(label="Copy Folder Path", command=lambda: self.copy("folder"))
         m.add_cascade(label="CRC SHA", menu=self._hash_menu(m))
@@ -1552,7 +1629,8 @@ class App:
         c.add_command(label="Open Folder Location", accelerator="Ctrl+Enter",
                       command=self.reveal_selected)
         c.add_separator()
-        c.add_command(label="Copy Full Path", accelerator="Ctrl+C", command=lambda: self.copy("path"))
+        c.add_command(label="Copy", accelerator="Ctrl+C", command=self.copy_files)
+        c.add_command(label="Copy Full Path", accelerator="Ctrl+Shift+C", command=lambda: self.copy("path"))
         c.add_command(label="Copy Name", command=lambda: self.copy("name"))
         c.add_command(label="Copy Folder Path", command=lambda: self.copy("folder"))
         c.add_cascade(label="CRC SHA", menu=self._hash_menu(c))
@@ -1583,7 +1661,8 @@ class App:
         t.bind("<Delete>", lambda ev: self.remove_selected())
         t.bind("<F2>", lambda ev: (self.begin_rename(), "break")[1])
         t.bind("<Control-a>", lambda ev: (self.select_all(), "break")[1])
-        t.bind("<Control-c>", lambda ev: (self.copy("path"), "break")[1])
+        t.bind("<Control-c>", self._ctrl_c)
+        t.bind("<Control-C>", self._ctrl_c)
         t.bind("<Button-3>", self._ctx)
         if IS_MAC:
             t.bind("<Button-2>", self._ctx)
@@ -1857,8 +1936,7 @@ class App:
         self._show_selected_path()
 
     def _set_path_label(self, text):
-        w = max(self.lbl_path.winfo_width() - 8, 100)
-        self.lbl_path.configure(text=self.elide_left(text, w))
+        self.lbl_path.configure(text=text)
 
     def _show_selected_path(self):
         if self._flash_text:
@@ -2770,7 +2848,7 @@ class App:
         hashes = [(HASH_ID + i, label) for i, (label, _) in enumerate(HASHES)]
         hashes.append((HASH_ID + len(HASHES), "*"))
         ours = [(1, "Open\tEnter", 0), (2, "Open Folder Location\tCtrl+Enter", 0), (0, None, 0),
-                (3, "Copy Full Path\tCtrl+C", 0), (4, "Copy Name", 0), (5, "Copy Folder Path", 0),
+                (8, "Copy\tCtrl+C", 0), (3, "Copy Full Path\tCtrl+Shift+C", 0), (4, "Copy Name", 0), (5, "Copy Folder Path", 0),
                 (0, "CRC SHA", 0, hashes), (0, None, 0),
                 (7, "Rename\tF2", 0), (6, "Remove from List\tDel", 0)]
         try:
@@ -2782,7 +2860,7 @@ class App:
             return False
         actions = {1: self.open_selected, 2: self.reveal_selected, 3: lambda: self.copy("path"),
                    4: lambda: self.copy("name"), 5: lambda: self.copy("folder"),
-                   6: self.remove_selected, 7: self.begin_rename}
+                   6: self.remove_selected, 7: self.begin_rename, 8: self.copy_files}
         if cid in actions:
             actions[cid]()
         elif HASH_ID <= cid <= HASH_ID + len(HASHES):
@@ -2854,6 +2932,29 @@ class App:
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
         self.root.update()
+
+    def copy_files(self):
+        es = self.selected()
+        if not es:
+            return
+        if not IS_WIN:
+            return self.copy("path")
+        paths = [os.path.normpath(e.path) for e in es if os.path.exists(e.path)]
+        if not paths:
+            return self.flash("Nothing to copy: file not found")
+        try:
+            copy_files_to_clipboard(self.root.winfo_id(), paths)
+        except Exception as ex:
+            return self.flash("Cannot copy files: %s" % ex)
+        gone = len(es) - len(paths)
+        self.flash("Copied %d item(s)%s" % (len(paths), ", %d missing skipped" % gone if gone else ""))
+
+    def _ctrl_c(self, ev):
+        if ev.state & 1:                     # Shift held
+            self.copy("path")
+        else:
+            self.copy_files()
+        return "break"
 
     def copy(self, what):
         es = self.selected()
