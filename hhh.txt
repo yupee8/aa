@@ -1,0 +1,288 @@
+@echo off
+rem ============================================================================
+rem  __xd_v1.1.cmd   Excel date stamper (use it from the right-click Send to menu)
+rem
+rem  REVISION RULE - applies to EVERY change made to this file:
+rem     1) raise XD_VERSION below, and 2) rename the file to the same number.
+rem     Numbering: 1.1, 1.2, 1.3 ... 1.9, then 2.1, 2.2 ... 2.9, then 3.1 and so on.
+rem     The minor number runs 1 to 9, then the major number goes up and the minor
+rem     restarts at 1. There is never an x.0.
+rem
+rem  CHANGELOG
+rem     1.1  First version.
+rem
+rem  INSTALL
+rem     Press Win+R, type shell:sendto, press Enter, and copy this file into that
+rem     folder (delete older __xd_v*.cmd copies there). Then select Excel files,
+rem     right-click, Send to, __xd_v1.1.
+rem     (Windows 11: right-click, Show more options, Send to.)
+rem ============================================================================
+setlocal
+
+rem ------------------------------- SETTINGS -----------------------------------
+rem Version - keep in step with the file name (see revision rule above)
+set "XD_VERSION=1.1"
+
+rem DATES - write TODAY, or TODAY+N / TODAY-N (days from today), or a fixed date
+rem as YYYY-MM-DD.   Fixed examples:  2026-12-12   2026-12-15
+rem   Revision sheet date = today        Cover date = today + 14 days
+set "XD_REV_DATE=TODAY"
+set "XD_COVER_DATE=TODAY+14"
+
+rem WHERE TO WRITE
+set "XD_COVER_SHEET=COVER"
+set "XD_COVER_CELL=B19"
+set "XD_REV_SHEET=REVISION"
+set "XD_REV_COL=B"
+
+rem REVISION COLUMN MODE
+rem   LAST = overwrite the last (lowest) cell in the column that has a value
+rem   NEXT = write into the first empty cell below that last value
+set "XD_REV_MODE=LAST"
+
+rem COVER RULE - when is the cover cell allowed to be written
+rem   NONEMPTY  = only if the cell is not empty (a lone dash counts as filled in)
+rem   NOTBLANK  = only if it has real content (skips empty and a lone dash)
+rem   BLANKONLY = only if it is empty or only contains a dash
+rem   ALWAYS    = always write it
+set "XD_COVER_RULE=NONEMPTY"
+
+rem 1 = Excel window visible while working, 0 = hidden
+set "XD_SHOW_EXCEL=1"
+rem 1 = show the Yes/No popup before touching any file, 0 = go straight ahead
+set "XD_CONFIRM=1"
+rem ---------------------------- END OF SETTINGS -------------------------------
+
+set "XD_SELF=%~f0"
+set "XD_PS=%TEMP%\__xd_%RANDOM%%RANDOM%.ps1"
+
+rem Copy the PowerShell part of this file (from the marker line down) to a temp .ps1
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$t=[IO.File]::ReadAllText($env:XD_SELF); $i=$t.IndexOf('###'+'PS###'); [IO.File]::WriteAllText($env:XD_PS,$t.Substring($i),(New-Object Text.UTF8Encoding $true))"
+if errorlevel 1 (
+    echo Could not prepare the PowerShell part of this script.
+    pause
+    exit /b 1
+)
+
+powershell -NoProfile -ExecutionPolicy Bypass -File "%XD_PS%" %*
+set "XD_RC=%ERRORLEVEL%"
+del "%XD_PS%" >nul 2>&1
+exit /b %XD_RC%
+
+###PS###
+# ---- PowerShell part: started by the batch part above, do not run it directly ----
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+$inv   = [Globalization.CultureInfo]::InvariantCulture    # keeps month names in English (Dec, not 12-gatsu)
+$title = "XD v$($env:XD_VERSION)"
+
+function Show-Box([string]$text, [string]$buttons = 'OK', [string]$icon = 'Information') {
+    $owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }
+    try   { return [System.Windows.Forms.MessageBox]::Show($owner, $text, $title, $buttons, $icon) }
+    finally { $owner.Dispose() }
+}
+
+function Resolve-XdDate([string]$spec, [string]$label) {
+    $s = $spec.Trim().ToUpper()
+    if ($s -eq 'TODAY') { return (Get-Date).Date }
+    if ($s -match '^TODAY\s*([+-])\s*(\d+)$') {
+        $n = [int]$Matches[2]
+        if ($Matches[1] -eq '-') { $n = -$n }
+        return (Get-Date).Date.AddDays($n)
+    }
+    try   { return [datetime]::ParseExact($spec.Trim(), 'yyyy-MM-dd', $inv) }
+    catch { throw "Bad $label setting '$spec'. Use TODAY, TODAY+N or YYYY-MM-DD." }
+}
+
+function Get-Sheet($wb, [string]$name) {
+    foreach ($s in $wb.Worksheets) { if ($s.Name -ieq $name) { return $s } }
+    return $null
+}
+
+# If the cell is part of a merged block, write to the block's top-left cell
+function Get-Anchor($cell) {
+    if ($cell.MergeCells -eq $true) { return $cell.MergeArea.Cells.Item(1, 1) }
+    return $cell
+}
+
+function Test-CoverAllowed([string]$cur) {
+    $t       = $cur.Trim()
+    $isEmpty = ($t -eq '')
+    $isDash  = ($t -eq '-' -or $t -eq "'-")
+    switch ($coverRule) {
+        'NONEMPTY'  { return (-not $isEmpty) }
+        'NOTBLANK'  { return (-not ($isEmpty -or $isDash)) }
+        'BLANKONLY' { return ($isEmpty -or $isDash) }
+        default     { return $true }
+    }
+}
+
+# ---------------- read settings ----------------
+$coverSheet = $env:XD_COVER_SHEET
+$coverCell  = $env:XD_COVER_CELL
+$revSheet   = $env:XD_REV_SHEET
+$revCol     = $env:XD_REV_COL
+$revMode    = $env:XD_REV_MODE.Trim().ToUpper()
+$coverRule  = $env:XD_COVER_RULE.Trim().ToUpper()
+
+try {
+    $revDate   = Resolve-XdDate $env:XD_REV_DATE   'XD_REV_DATE'
+    $coverDate = Resolve-XdDate $env:XD_COVER_DATE 'XD_COVER_DATE'
+} catch {
+    [void](Show-Box $_.Exception.Message 'OK' 'Error')
+    exit 1
+}
+
+# The leading apostrophe makes Excel store the date as text, exactly like typing '2026/Dec/15
+$revText   = "'" + $revDate.ToString('yyyy/MMM/dd', $inv)
+$coverText = "'" + $coverDate.ToString('yyyy/MMM/dd', $inv)
+
+# ---------------- collect files ----------------
+if ($args.Count -eq 0) {
+    [void](Show-Box "No files received.`r`n`r`nSelect Excel files, right-click, Send to, then pick this script." 'OK' 'Information')
+    exit 0
+}
+
+$exts    = '.xls', '.xlsx', '.xlsm', '.xlsb'
+$files   = @()
+$ignored = @()
+foreach ($a in $args) {
+    $p = [IO.Path]::GetFullPath([string]$a)
+    $n = [IO.Path]::GetFileName($p)
+    $e = [IO.Path]::GetExtension($p).ToLower()
+    if (($exts -contains $e) -and (-not $n.StartsWith('~$')) -and (Test-Path -LiteralPath $p -PathType Leaf)) { $files += $p }
+    else { $ignored += $n }
+}
+if ($files.Count -eq 0) {
+    [void](Show-Box 'None of the selected files is an Excel file (.xls .xlsx .xlsm .xlsb).' 'OK' 'Warning')
+    exit 0
+}
+
+# ---------------- popup: what will be written where ----------------
+$coverRuleDesc = switch ($coverRule) {
+    'NONEMPTY'  { 'only if the cell is not empty (a lone "-" counts as filled in)' }
+    'NOTBLANK'  { 'only if the cell has real content (skipped if empty or just "-")' }
+    'BLANKONLY' { 'only if the cell is empty or just "-"' }
+    default     { 'always' }
+}
+$revCellDesc = if ($revMode -eq 'NEXT') { "first empty cell below the last value in column $revCol" }
+               else                     { "last cell with a value in column $revCol (${revCol}:${revCol})" }
+
+$fileList = ($files | Select-Object -First 8 | ForEach-Object { '    ' + (Split-Path -Leaf $_) }) -join "`r`n"
+if ($files.Count -gt 8) { $fileList += "`r`n    ... +$($files.Count - 8) more" }
+
+$msg = "Files ($($files.Count)):`r`n$fileList`r`n`r`n" +
+       "1)  Sheet:  $coverSheet`r`n     Cell:     $coverCell`r`n     Input:   $coverText`r`n     Rule:     $coverRuleDesc`r`n`r`n" +
+       "2)  Sheet:  $revSheet`r`n     Cell:     $revCellDesc`r`n     Input:   $revText`r`n`r`n" +
+       "Each file is saved after the changes.`r`nContinue?"
+
+if ($env:XD_CONFIRM -ne '0') {
+    if ((Show-Box $msg 'YesNo' 'Question') -ne 'Yes') { exit 0 }
+}
+
+# ---------------- process ----------------
+$log = New-Object System.Collections.Generic.List[string]
+foreach ($n in $ignored) { $log.Add("[IGNORED] $n (not an Excel file)") }
+$nSaved = 0; $nUnchanged = 0; $nFailed = 0
+$xl = $null
+
+try {
+    $xl = New-Object -ComObject Excel.Application
+    $xl.Visible        = ($env:XD_SHOW_EXCEL -ne '0')
+    $xl.DisplayAlerts  = $false
+    $xl.AutomationSecurity = 3     # macros stay disabled while opening (xlsm files keep their macros)
+
+    foreach ($f in $files) {
+        $name    = Split-Path -Leaf $f
+        $wb      = $null
+        $notes   = @()
+        $changed = $false
+        $problem = $false
+        Write-Host "Opening $name ..."
+
+        try {
+            $wb = $xl.Workbooks.Open($f, 0, $false)
+            if ($wb.ReadOnly) { throw 'opened read-only (file in use by someone else?)' }
+
+            # ---- COVER sheet ----
+            try {
+                $ws = Get-Sheet $wb $coverSheet
+                if ($null -eq $ws) { throw "sheet '$coverSheet' not found" }
+                $c   = Get-Anchor $ws.Range($coverCell)
+                $v   = $c.Value2
+                $cur = if ($null -eq $v) { '' } else { [string]$v }
+                if (Test-CoverAllowed $cur) {
+                    $c.Value2 = $coverText
+                    $changed  = $true
+                    $notes   += "$coverSheet!$coverCell = $coverText"
+                } else {
+                    $notes   += "$coverSheet!$coverCell skipped by rule $coverRule (current value: '$cur')"
+                }
+            } catch { $problem = $true; $notes += "$coverSheet FAILED - $($_.Exception.Message)" }
+
+            # ---- REVISION sheet ----
+            try {
+                $ws = Get-Sheet $wb $revSheet
+                if ($null -eq $ws) { throw "sheet '$revSheet' not found" }
+                $colR    = $ws.Range($revCol + ':' + $revCol)
+                $bottom  = $colR.Cells.Item($ws.Rows.Count, 1).End(-4162)     # -4162 = xlUp
+                $hasData = -not ($bottom.Row -eq 1 -and [string]::IsNullOrEmpty([string]$bottom.Value2))
+                $target  = $null
+                if ($revMode -eq 'NEXT') {
+                    $row    = if ($hasData) { $bottom.Row + 1 } else { 1 }
+                    $target = $ws.Cells.Item($row, $colR.Column)
+                } elseif ($hasData) {
+                    $target = $bottom
+                }
+                if ($null -eq $target) {
+                    $notes += "$revSheet column $revCol is empty - nothing to revise"
+                } else {
+                    $target   = Get-Anchor $target
+                    $target.Value2 = $revText
+                    $changed  = $true
+                    $notes   += "$revSheet!" + $target.Address($false, $false) + " = $revText"
+                }
+            } catch { $problem = $true; $notes += "$revSheet FAILED - $($_.Exception.Message)" }
+
+            if ($changed) {
+                $wb.Save()
+                $nSaved++
+                $tag = if ($problem) { 'SAVED, with issues' } else { 'SAVED' }
+            } else {
+                if ($problem) { $nFailed++; $tag = 'NOT CHANGED' } else { $nUnchanged++; $tag = 'UNCHANGED' }
+            }
+        } catch {
+            $nFailed++
+            $tag    = 'FAILED'
+            $notes += $_.Exception.Message
+        } finally {
+            if ($null -ne $wb) { try { $wb.Close($false) } catch {} }
+        }
+
+        $log.Add("[$tag] $name")
+        foreach ($t in $notes) { $log.Add("       $t") }
+    }
+}
+catch {
+    [void](Show-Box "Excel could not be used:`r`n$($_.Exception.Message)" 'OK' 'Error')
+    exit 1
+}
+finally {
+    if ($null -ne $xl) {
+        try { $xl.Quit() } catch {}
+        try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($xl) } catch {}
+    }
+}
+
+# ---------------- result popup ----------------
+$logPath = Join-Path $env:TEMP '__xd_last_run.log'
+try { Set-Content -LiteralPath $logPath -Value $log -Encoding UTF8 } catch {}
+
+$maxLines = 25
+$shown    = ($log | Select-Object -First $maxLines) -join "`r`n"
+if ($log.Count -gt $maxLines) { $shown += "`r`n... +$($log.Count - $maxLines) more lines. Full log: $logPath" }
+
+$summary = "Done.   Saved: $nSaved    Unchanged: $nUnchanged    Failed: $nFailed`r`n`r`n$shown"
+$icon    = if ($nFailed -gt 0) { 'Warning' } else { 'Information' }
+[void](Show-Box $summary 'OK' $icon)
+if ($nFailed -gt 0) { exit 1 } else { exit 0 }
