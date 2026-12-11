@@ -1,0 +1,188 @@
+"""
+PDF Unlocker
+Drag one or more PDFs onto the window. Restrictions are removed and the
+result is saved next to the original as  <name>_u.pdf
+
+Install:  pip install pikepdf tkinterdnd2
+Run:      python __pdfu_v1.1.py        (or:  py __pdfu_v1.1.py)
+          Windows: double-click works too. To hide the console window,
+          run with  pythonw  or rename the file extension to .pyw
+"""
+
+# ======================================================================
+# VERSION RULE
+# Increase __version__ on EVERY revision, and rename the file to match
+# (example: version "1.2" -> __pdfu_v1.2.py).
+#
+# The minor number counts 1 to 9, then rolls over to the next major
+# number starting again at 1 (there is no x.0):
+#     1.1, 1.2, 1.3 ... 1.9, 2.1, 2.2 ... 2.9, 3.1, ...
+#
+# Changelog (newest first):
+#     1.1  Renamed file, added version number + version rule
+#     1.0  First release (drag & drop unlock, saves as _u.pdf)
+# ======================================================================
+__version__ = "1.1"
+
+import os
+import sys
+import tkinter as tk
+from tkinter import filedialog, messagebox
+
+try:
+    import pikepdf
+except ImportError:
+    _r = tk.Tk()
+    _r.withdraw()
+    messagebox.showerror("Missing package", "Run this first:\n\npip install pikepdf tkinterdnd2")
+    sys.exit(1)
+
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+    HAS_DND = True
+except ImportError:
+    HAS_DND = False
+
+# ---------- theme ----------
+BG = "#17171c"
+PANEL = "#1f1f27"
+BORDER = "#3a3a48"
+ACCENT = "#7c8cff"
+TEXT = "#e6e6ee"
+MUTED = "#8a8a9a"
+OK = "#5fd38d"
+WARN = "#f0b44c"
+ERR = "#ff6b6b"
+FONT = ("Segoe UI", 10)
+
+
+def unlock(path):
+    """Return (status, message). status is 'ok', 'skip' or 'err'."""
+    if not path.lower().endswith(".pdf"):
+        return "err", "not a PDF"
+    out = os.path.splitext(path)[0] + "_u.pdf"
+    try:
+        with pikepdf.open(path) as pdf:  # empty password by default
+            if not pdf.is_encrypted:
+                return "skip", "not protected"
+            pdf.save(out, encryption=False)
+        return "ok", os.path.basename(out)
+    except pikepdf.PasswordError:
+        return "err", "needs an open password"
+    except Exception as e:
+        return "err", str(e)[:60]
+
+
+def dark_titlebar(win):
+    """Dark title bar on Windows 10/11 (ignored elsewhere)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        win.update()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        val = ctypes.c_int(1)
+        for attr in (20, 19):
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)
+            ) == 0:
+                break
+    except Exception:
+        pass
+
+
+class App:
+    W, H = 340, 290
+
+    def __init__(self):
+        self.root = TkinterDnD.Tk() if HAS_DND else tk.Tk()
+        r = self.root
+        r.title(f"PDF Unlocker v{__version__}")
+        r.configure(bg=BG)
+        r.resizable(False, False)
+        x = (r.winfo_screenwidth() - self.W) // 2
+        y = (r.winfo_screenheight() - self.H) // 3
+        r.geometry(f"{self.W}x{self.H}+{x}+{y}")
+
+        # drop zone
+        self.zone = tk.Canvas(r, width=300, height=130, bg=PANEL,
+                              highlightthickness=0, cursor="hand2")
+        self.zone.pack(padx=20, pady=(20, 10))
+        self.rect = self.zone.create_rectangle(6, 6, 294, 124, outline=BORDER,
+                                               width=2, dash=(6, 5))
+        self.zone.create_text(150, 55, text="Drop PDF here", fill=TEXT,
+                              font=("Segoe UI Semibold", 15))
+        sub = "or click to browse" if HAS_DND else "click to browse  (pip install tkinterdnd2 for drag & drop)"
+        self.zone.create_text(150, 85, text=sub, fill=MUTED, font=("Segoe UI", 9),
+                              width=260, justify="center")
+        self.zone.bind("<Button-1>", self.browse)
+        self.zone.bind("<Enter>", lambda e: self.hover(True))
+        self.zone.bind("<Leave>", lambda e: self.hover(False))
+
+        # log
+        self.log = tk.Text(r, height=6, bg=BG, fg=TEXT, font=("Consolas", 9),
+                           relief="flat", bd=0, highlightthickness=0,
+                           state="disabled", wrap="none", cursor="arrow")
+        self.log.pack(fill="both", expand=True, padx=22, pady=(0, 14))
+        self.log.tag_config("ok", foreground=OK)
+        self.log.tag_config("skip", foreground=WARN)
+        self.log.tag_config("err", foreground=ERR)
+        self.log.tag_config("dim", foreground=MUTED)
+        self.write(f"Ready.  (v{__version__})", "dim")
+
+        if HAS_DND:
+            self.zone.drop_target_register(DND_FILES)
+            self.zone.dnd_bind("<<DropEnter>>", self.on_enter)
+            self.zone.dnd_bind("<<DropLeave>>", self.on_leave)
+            self.zone.dnd_bind("<<Drop>>", self.on_drop)
+
+        dark_titlebar(r)
+
+    # ----- ui helpers -----
+    def hover(self, on):
+        self.zone.itemconfig(self.rect, outline=ACCENT if on else BORDER)
+
+    def write(self, msg, tag=""):
+        self.log.config(state="normal")
+        self.log.insert("end", msg + "\n", tag)
+        self.log.see("end")
+        self.log.config(state="disabled")
+
+    # ----- events -----
+    def on_enter(self, event):
+        self.hover(True)
+        return event.action
+
+    def on_leave(self, event):
+        self.hover(False)
+        return event.action
+
+    def on_drop(self, event):
+        self.hover(False)
+        self.process(self.root.tk.splitlist(event.data))
+        return event.action
+
+    def browse(self, _=None):
+        files = filedialog.askopenfilenames(title="Select PDF(s)",
+                                            filetypes=[("PDF files", "*.pdf")])
+        if files:
+            self.process(files)
+
+    def process(self, paths):
+        for p in paths:
+            name = os.path.basename(p)
+            status, msg = unlock(p)
+            if status == "ok":
+                self.write(f"✔ {name}  →  {msg}", "ok")
+            elif status == "skip":
+                self.write(f"– {name}: {msg}", "skip")
+            else:
+                self.write(f"✘ {name}: {msg}", "err")
+            self.root.update_idletasks()
+
+    def run(self):
+        self.root.mainloop()
+
+
+if __name__ == "__main__":
+    App().run()
